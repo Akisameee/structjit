@@ -1,0 +1,200 @@
+"""Bind names to nodes and assemble fields into Struct declarations."""
+
+import operator
+from dataclasses import dataclass, replace
+from functools import partial
+
+from .expr import MISSING
+from .nodes import (
+    AlignNode,
+    Assert,
+    ChoiceNode,
+    ComparisonMixin,
+    EmptyNode,
+    InlineNode,
+    Node,
+    PaddingNode,
+    RepeatNode,
+    StructNode,
+    StructRefNode,
+    bounds,
+)
+from .python import decode as decode_struct, encode as encode_struct
+from .tree import tree as render_tree
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Field(ComparisonMixin):
+    name: str | None
+    node: Node
+
+    def _compare(self, key, other):
+        # Keep normal class identity comparisons on the struct type itself.
+        if isinstance(self.node, StructNode):
+            return self(**{key: other})
+        return Field(self.name, getattr(operator, key)(self.node, other))
+
+    def __call__(self, **options):
+        return Field(self.name, self.node.constrain(**options))
+
+    def __rtruediv__(self, name):
+        return name / self.node
+
+    def __or__(self, other):
+        other = as_field(other)
+        if self.name is not None and other.name is not None and self.name != other.name:
+            raise ValueError(f'incompatible choice names {self.name!r} and {other.name!r}')
+        name = self.name if self.name is not None else other.name
+        return Field(name, self.node | other.node)
+
+    def __ror__(self, other):
+        if not isinstance(other, Node):
+            return NotImplemented
+        return Field(self.name, other | self.node)
+
+    def __mul__(self, count):
+        return Field(self.name, self.node * count)
+
+    def __matmul__(self, condition):
+        return Field(self.name, self.node @ condition)
+
+    def __and__(self, condition):
+        return Field(self.name, self.node & condition)
+
+    def __getitem__(self, limit):
+        return Field(self.name, self.node[limit])
+
+    def _members(self):
+        return (self,) if self.name is not None else self.node._members()
+
+    def __add__(self, other):
+        if isinstance(other, Assert):
+            return InlineNode(self._members() + (other,))
+        return InlineNode(self._members() + as_field(other)._members())
+
+    def __radd__(self, other):
+        if not isinstance(other, Node):
+            return NotImplemented
+        return InlineNode(other._members() + self._members())
+
+
+def as_field(item):
+    if isinstance(item, Field):
+        return item
+    if isinstance(item, Node):
+        return Field(None, item)
+    raise TypeError(f'expected a Node, Field or Struct, got {item!r}')
+
+
+def _bind(node):
+    """Give each complete anonymous + layout one result type."""
+    if isinstance(node, InlineNode):
+        cls = type('Inline', (Struct,), {'fields': node.fields})
+        if node.assertions or node.default is not MISSING:
+            return StructRefNode(cls, assertions=node.assertions, default=node.default)
+        return cls
+    if isinstance(node, ChoiceNode):
+        branches = tuple(
+            (guard, _bind(child))
+            for guard, child in node.branches
+        )
+        return replace(node, branches=branches)
+    if isinstance(node, RepeatNode):
+        return replace(node, node=_bind(node.node))
+    return node
+
+
+def _anonymous(node):
+    if isinstance(node, ChoiceNode):
+        return all(_anonymous(child) for _, child in node.branches)
+    return isinstance(node, (EmptyNode, PaddingNode, AlignNode))
+
+
+class Struct(metaclass=StructNode):
+    fields = ()
+    min_len = max_len = None
+    _bounds = ()
+
+    def __init_subclass__(cls):
+        super().__init_subclass__()
+        if 'layers' in vars(cls):
+            raise TypeError(f'{cls.__name__}: declare fields instead of layers')
+        fields = []
+        names = set()
+        for item in cls.fields:
+            if isinstance(item, Assert):
+                fields.append(item)
+                continue
+            field = as_field(item)
+            name = field.name
+            if _anonymous(field.node):
+                if name is not None:
+                    raise ValueError('cursor operations cannot have names')
+            elif not isinstance(name, str) or not name.isidentifier() or name in names:
+                raise ValueError(f'{cls.__name__}: invalid or duplicate name {name!r}')
+            else:
+                names.add(name)
+            fields.append(Field(name, _bind(field.node)))
+        cls.fields = tuple(fields)
+        cls._bounds = bounds(cls.min_len, cls.max_len)
+        # Never inherit a parent's compiled layout, even if it is decorated later.
+        cls._encoder = cls._decoder = None
+
+    def __init__(self, **kwargs):
+        for field in type(self).fields:
+            if isinstance(field, Assert):
+                continue
+            if field.name is not None and field.node.default is not MISSING:
+                setattr(self, field.name, field.node.default)
+        vars(self).update(kwargs)
+
+    def __repr__(self):
+        attrs = ', '.join(f'{k}={v!r}' for k, v in vars(self).items())
+        return f'{type(self).__name__}({attrs})'
+
+    @classmethod
+    def tree(cls):
+        return render_tree(cls)
+
+    @classmethod
+    def decode(cls, data):
+        return decode_struct(cls, data)
+
+    def decode_into(self, data):
+        vars(self).update(vars(type(self).decode(data)))
+
+    def encode(self):
+        return encode_struct(self)
+
+    def __bytes__(self):
+        return type(self).encode(self)
+
+
+def sjit(cls=None, *, directory=None):
+    """Compile both directions at decoration time, only for this Struct class."""
+    if cls is None:
+        return partial(sjit, directory=directory)
+
+    from .llvm import compile_decoder, compile_encoder
+
+    # Publish the methods only after both directions have compiled successfully.
+    encoder = compile_encoder(cls, directory=directory)
+    decoder = compile_decoder(cls, directory=directory)
+
+    def encode(self):
+        codec = type(self)._encoder
+        return encode_struct(self) if codec is None else codec.encode(self)
+
+    @classmethod
+    def decode(owner, data):
+        if owner._decoder is None:
+            return decode_struct(owner, data)
+        if isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        return owner._decoder.decode(data)
+
+    cls._encoder = encoder
+    cls._decoder = decoder
+    cls.encode = encode
+    cls.decode = decode
+    return cls

@@ -1,0 +1,172 @@
+"""Deterministic search graph identity and relocatable codec cache records."""
+
+import json
+import struct
+import zlib
+from collections.abc import Iterable, Mapping
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from ..errors import DecodeError, EncodeError
+from ..expr import MISSING, Expr
+from ..fields import Struct
+from ..ir import OpType
+from ..lower import bind_graph
+
+# Bump for incompatible code generation, reference recipes, or record layouts.
+ABI = 2
+_HEADER = struct.Struct('>II')
+_FIXED = {
+    'missing': MISSING,
+    'none': None,
+    'zero': 0,
+    'dict': dict,
+    'bytes': bytes,
+    'int': int,
+    'sequences': (list, tuple),
+    'excluded': (Mapping, str),
+    'iterable': Iterable,
+    'TypeError': TypeError,
+    'IndexError': IndexError,
+    'OverflowError': OverflowError,
+    'NotImplementedError': NotImplementedError,
+    'DecodeError': DecodeError,
+    'EncodeError': EncodeError,
+}
+_FIXED_NAMES = {obj: name for name, obj in _FIXED.items()}
+
+
+def _json(value):
+    return json.dumps(value, separators=(',', ':'), allow_nan=False).encode('ascii')
+
+
+class Layout:
+    """Number reachable graphs and resolve symbolic references in the current process."""
+
+    def __init__(self, root, encoding):
+        self.root = root
+        self.encoding = encoding
+        self.plans = {}
+        self.ids = {}
+        self.bindings = {}
+        pending = [root]
+        while pending:
+            cls = pending.pop()
+            if cls in self.ids:
+                continue
+            if not issubclass(cls, Struct) or cls is Struct or cls.__new__ is not object.__new__:
+                raise NotImplementedError('LLVM requires a plain Struct with its original layout')
+            self.ids[cls] = len(self.ids)
+            bound = bind_graph(cls, encoding=encoding)
+            self.bindings[cls] = bound
+            self.plans[cls] = bound.graph
+            pending.extend(reversed(bound.children))
+        self.classes = tuple(self.plans)
+        self.signature = tuple(self._plan(cls) for cls in self.classes)
+
+    def child(self, cls, target):
+        return self.bindings[cls].children[target]
+
+    def _expr(self, value):
+        if isinstance(value, Expr):
+            return 'expr', value._op, tuple(map(self._expr, value._args))
+        if type(value) is list:
+            return 'list', tuple(map(self._expr, value))
+        if value is None or type(value) in (str, int, bool):
+            return value
+        if isinstance(value, int):
+            # Some operations (index, divisor) require an exact builtin int.
+            return 'int_subclass', int(value)
+        raise NotImplementedError(f'unsupported LLVM expression: {value!r}')
+
+    def _plan(self, cls):
+        plan = self.plans[cls]
+        children = tuple(self.ids[child] for child in self.bindings[cls].children)
+        results = tuple(
+            (result.type.name, result.parts, result.target, result.scalar)
+            for result in plan.results
+        )
+        blocks = []
+        for block in plan.blocks:
+            ops = []
+            for op in block.ops:
+                site = op.site
+                location = None if site is None else site.id
+                if op.type is OpType.ENTER:
+                    args = (site.role.name, site.index, site.name, site.has_default)
+                else:
+                    args = tuple(map(self._expr, op.inputs))
+                wire = op.wire
+                if wire is not None:
+                    wire = (wire.type.name, wire.bits, wire.signed, wire.endian, wire.checked)
+                ops.append((op.type.name, location, args, wire))
+            edges = tuple(
+                (edge.target, self._expr(edge.guard), edge.commit)
+                for edge in block.edges
+            )
+            blocks.append((ops, edges))
+        return plan.name, children, results, plan.entry, blocks
+
+    def fingerprint(self, platform):
+        return sha256(_json((ABI, platform, self.encoding, self.signature))).hexdigest()
+
+    def reference(self, obj):
+        if isinstance(obj, type) and obj in self.ids:
+            return 'struct', self.ids[obj]
+        if isinstance(obj, str):
+            return 'message', obj
+        return 'fixed', _FIXED_NAMES[obj]
+
+    def resolve(self, key):
+        match key:
+            case 'struct', index:
+                return self.classes[index]
+            case 'field', index, field:
+                return self.plans[self.classes[index]].fields[field].name
+            case 'default', index, site:
+                return self.bindings[self.classes[index]].defaults[site]
+            case 'fixed', name:
+                return _FIXED[name]
+            case 'message', str(message):
+                return message
+        raise ValueError('invalid reference in codec cache')
+
+
+def load(path, fingerprint, layout):
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    checksum, payload = data[:32], data[32:]
+    if sha256(bytes.fromhex(fingerprint) + payload).digest() != checksum:
+        return None
+    try:
+        refs_len, ir_len = _HEADER.unpack_from(payload)
+        start = _HEADER.size
+        end = start + refs_len
+        if end + ir_len >= len(payload):
+            return None
+        keys = json.loads(payload[start:end])
+        constants = tuple(map(layout.resolve, keys))
+    except (ValueError, KeyError, IndexError, TypeError, struct.error):
+        return None
+    return constants, payload[end:end + ir_len], payload[end + ir_len:]
+
+
+def save(path, fingerprint, references, ir, obj):
+    # Keep the diagnostic text available without parsing it on a warm start.
+    refs = _json(references)
+    text = zlib.compress(ir.encode(), level=1)
+    payload = _HEADER.pack(len(refs), len(text)) + refs + text + obj
+    checksum = sha256(bytes.fromhex(fingerprint) + payload).digest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(file.name)
+    try:
+        with file:
+            file.write(checksum)
+            file.write(payload)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
