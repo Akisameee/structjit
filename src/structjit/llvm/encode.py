@@ -2,12 +2,14 @@
 
 from collections.abc import Iterable, Mapping
 
-from ..expr import MISSING
-from ..ir import WireType
+from ..expr import MISSING, Expr
+from ..ir import DefaultType, Role, WireType
 from .emitter import (
     BUFFER,
     CUR,
+    FACTORIES,
     FRAME,
+    HEADER,
     I1,
     I8,
     I32,
@@ -16,11 +18,11 @@ from .emitter import (
     NULL,
     OUTPUT,
     OWNERS,
-    POS,
     PTR,
     REFS,
     SEQUENCES,
     STACK,
+    TAG,
     USED,
     VALUE,
 )
@@ -81,6 +83,12 @@ class EncodeEmitter(ScanEmitter):
             with mapping:
                 self.require(self.instance(source, dict))
 
+        if root in self.compiler.factories:
+            # Keep the memo alive across all retries inside this Struct.
+            memo = self.checked(self.call('PyDict_New'))
+            self.pin(memo, owned=True)
+            self.write(self.base, FACTORIES, self.b.ptrtoint(memo, I64))
+
     def field_input(self, site):
         b = self.b
         missing = self.ref(MISSING)
@@ -99,11 +107,35 @@ class EncodeEmitter(ScanEmitter):
     def input_value(self, site, supplied):
         if supplied is None:
             supplied = self.get_input(self.get(CUR))
-        if site.has_default:
-            absent = self.b.icmp_unsigned('==', supplied, self.ref(MISSING))
-            key = ('default', self.compiler.layout.ids[self.fn_root], site.id)
-            supplied = self.b.select(absent, self.reference(key), supplied)
-        return supplied
+        if site.default_type is DefaultType.NONE:
+            return supplied
+        b = self.b
+        absent = b.icmp_unsigned('==', supplied, self.ref(MISSING))
+        key = ('default', self.compiler.layout.ids[self.fn_root], site.id)
+        if site.default_type is DefaultType.VALUE:
+            return b.select(absent, self.reference(key), supplied)
+
+        before = b.block
+        with b.if_then(absent):
+            memo = b.inttoptr(self.read(self.base, FACTORIES), PTR)
+            slot = self.reference(('factory_key', site.id))
+            cached = self.call('PyDict_GetItemWithError', memo, slot)
+            found = b.block
+            with b.if_then(b.icmp_unsigned('==', cached, NULL)):
+                self.check_error(b.icmp_unsigned('!=', self.call('PyErr_Occurred'), NULL))
+                obj = self.checked(self.call('PyObject_CallNoArgs', self.reference(key)))
+                status = self.call('PyDict_SetItem', memo, slot, obj)
+                self.call('Py_DecRef', obj)
+                self.check_error(b.icmp_signed('<', status, I32(0)))
+                created = b.block
+            generated = b.phi(PTR)
+            generated.add_incoming(cached, found)
+            generated.add_incoming(obj, created)
+            ready = b.block
+        result = b.phi(PTR)
+        result.add_incoming(supplied, before)
+        result.add_incoming(generated, ready)
+        return result
 
     def absent(self, obj):
         return self.b.or_(
@@ -144,6 +176,16 @@ class EncodeEmitter(ScanEmitter):
         result.add_incoming(saved, retry_block)
         return result
 
+    def input_length(self, op, index):
+        site = self.plan.fields[index]
+        source = self.input_value(site, self.field_input(site))
+        if op == 'input_count':
+            return self.call('PyTuple_Size', self.sequence(source))
+        self.require(self.instance(source, bytes))
+        size = self.call('PyBytes_Size', source)
+        self.check_error(self.b.icmp_signed('<', size, I64(0)))
+        return size
+
     def prepare_items(self, low, high):
         cell = self.get(CUR)
         items = self.sequence(self.get_input(cell))
@@ -151,12 +193,69 @@ class EncodeEmitter(ScanEmitter):
         self.require(self.b.icmp_unsigned('>=', length, low))
         self.require(self.b.icmp_unsigned('<=', length, high))
         self.set_input(cell, items)
+        # A Repeat has no Choice tag. Memoize whether any element can run
+        # Python during integer conversion, including on a later retry.
+        self.write(cell, TAG, I64(0))
         return length
 
-    def output(self, width):
-        """Grow in words. POS alone controls which bits are valid after a retry."""
+    def exact_int(self, obj):
+        kind = self.checked(self.call('PyObject_Type', obj))
+        exact = self.b.icmp_unsigned('==', kind, self.ref(int))
+        self.call('Py_DecRef', kind)
+        return exact
+
+    def expr(self, expr, missing='error'):
+        if not isinstance(expr, Expr) or expr._op != 'input_hint':
+            return super().expr(expr, missing)
         b = self.b
-        pos = self.get(POS)
+        cell = self.read(self.base, HEADER + expr._args[0])
+        source = self.get_input(cell)
+        exact = self.exact_int(source)
+        before = b.block
+        with b.if_then(exact):
+            # Outside uint64 the original assignment always rejects the input.
+            # A masked hint can only retain extra paths in that case.
+            number = self.call('PyLong_AsUnsignedLongLongMask', source)
+            converted = b.block
+        result = b.phi(I64)
+        result.add_incoming(I64(-1), before)
+        result.add_incoming(number, converted)
+        return result
+
+    def context(self, name):
+        if name != 'opaque_items':
+            return super().context(name)
+        b = self.b
+        cell = self.get(CUR)
+        with b.if_then(b.icmp_unsigned('==', self.read(cell, TAG), I64(0))):
+            items = self.get_input(cell)
+            count = self.call('PyTuple_Size', items)
+            self.write(cell, TAG, I64(1))
+            start = b.block
+            loop, check, opaque, done = (
+                self.block(label)
+                for label in ('inspect', 'check_type', 'opaque', 'inspected')
+            )
+            b.branch(loop)
+            b.position_at_end(loop)
+            i = b.phi(I64)
+            i.add_incoming(I64(0), start)
+            b.cbranch(b.icmp_unsigned('<', i, count), check, done)
+            b.position_at_end(check)
+            item = self.checked(self.call('PyTuple_GetItem', items, i))
+            exact = self.exact_int(item)
+            i.add_incoming(b.add(i, I64(1)), b.block)
+            b.cbranch(exact, loop, opaque)
+            b.position_at_end(opaque)
+            self.write(cell, TAG, I64(2))
+            b.branch(done)
+            b.position_at_end(done)
+        opaque = b.icmp_unsigned('==', self.read(cell, TAG), I64(2))
+        return b.zext(opaque, I64)
+
+    def ensure_span(self, pos, width, wire):
+        """Grow the output before writing. Capacity survives a retry."""
+        b = self.b
         end = b.add(pos, width)
         with b.if_then(b.icmp_unsigned('>=', end, I64(1 << 63)), likely=False):
             b.ret(I32(-4))
@@ -165,26 +264,34 @@ class EncodeEmitter(ScanEmitter):
         with b.if_then(b.icmp_unsigned('>', needed, used)):
             result = b.call(self.compiler.reserve, [self.ptr(OUTPUT), b.sub(needed, used)])
             self.check_error(b.icmp_signed('<', result, I64(0)))
-        self.set(POS, end)
-        return b.bitcast(self.get(OUTPUT, BUFFER), PTR), pos, end
+            # Masked writes preserve adjacent bits. Initialize new words before
+            # their first read. A bytes copy fully replaces all but its last word.
+            words = self.get(OUTPUT, BUFFER)
+            if wire.type in (WireType.INTEGER, WireType.BYTES):
+                b.store(I64(0), b.gep(words, [b.sub(needed, I64(1))]))
+            else:
+                clear = self.compiler.module.declare_intrinsic('llvm.memset', [PTR, I64])
+                dest = b.bitcast(b.gep(words, [used]), PTR)
+                b.call(clear, [dest, I8(0), b.shl(b.sub(needed, used), I64(3)), I1(0)])
+        return end
 
-    def write_bits(self, width, number):
+    def write_bits(self, start, width, number):
         b = self.b
-        data, pos, end = self.output(width)
+        data = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
+        end = b.add(start, width)
         before = b.block
         test, write, done = self.block('bits'), self.block('write'), self.block('written')
         b.branch(test)
         b.position_at_end(test)
         at = b.phi(I64)
-        at.add_incoming(pos, before)
+        at.add_incoming(start, before)
         b.cbranch(b.icmp_unsigned('<', at, end), write, done)
         b.position_at_end(write)
         ptr = b.gep(data, [b.lshr(at, I64(3))])
         offset = b.and_(at, I64(7))
-        # A new octet starts at zero. Preserve only the preceding bits on retry.
         shift = b.trunc(b.sub(I64(7), offset), I8)
         mask = b.shl(I8(1), shift)
-        old = b.select(b.icmp_unsigned('==', offset, I64(0)), I8(0), b.load(ptr))
+        old = b.load(ptr)
         index = b.sub(b.sub(end, at), I64(1))
         bit = b.and_(b.lshr(number, b.and_(index, I64(63))), I64(1))
         bit = b.select(b.icmp_unsigned('<', index, I64(64)), bit, I64(0))
@@ -205,40 +312,78 @@ class EncodeEmitter(ScanEmitter):
                 self.check_error(b.icmp_signed('==', overflow, I32(0)))
                 self.call('PyErr_Clear')
                 b.branch(self.fail)
-        limit = b.shl(I64(1), b.and_(width, I64(63)))
-        fits = b.icmp_unsigned('<', number, limit)
-        self.require(b.or_(b.icmp_unsigned('>=', width, I64(64)), fits))
+        if width is not None:
+            self.require(b.icmp_unsigned('<', number, I64(1 << width)))
         return number
 
-    def primitive(self, wire, inputs):
+    def assigned(self, cell, wire, expr):
         b = self.b
-        cell = self.get(CUR)
+        number = self.expr(expr)
+        self.require(b.icmp_unsigned('<', number, I64(1 << wire.bits)))
+        source = self.get_input(cell)
+        with b.if_then(b.icmp_unsigned('!=', source, self.ref(MISSING))):
+            supplied = self.unsigned(source, wire.bits)
+            self.require(b.icmp_unsigned('==', supplied, number))
+        return number
+
+    def assign(self, op):
+        site, wire = op.site, op.wire
+        target, source = op.inputs
+        # The preceding SET usually produced this exact slot in the same block.
+        if target._op == 'buffer' and self.last_value is not None and source is self.last_value[0]:
+            _, cell, number = self.last_value
+            self.last_value = None
+            self.store_buffer(op, cell, number)
+            return
+        if site.role is Role.FIELD:
+            cell = self.read(self.base, HEADER + site.index)
+        else:
+            cell = self.get(CUR)
+        if target._op == 'buffer':
+            number = self.read(cell, VALUE) if source._op == 'value' else self.expr(source)
+            self.store_buffer(op, cell, number)
+            return
+        if source._op == 'assigned':
+            number = self.assigned(cell, wire, source._args[0])
+        elif source._op == 'input':
+            number = self.unpack_input(cell, wire)
+        else:
+            number = self.expr(source)
+        self.write(cell, VALUE, number)
+        self.last_value = target, cell, number
+
+    def unpack_input(self, cell, wire):
+        b = self.b
         source = self.get_input(cell)
         if wire.type is WireType.EMPTY:
             self.require(self.absent(source))
-            self.write(cell, VALUE, I64(-1))
-            return
+            return I64(-1)
         if wire.type is WireType.BYTES:
-            length = self.expr(inputs[0])
             self.require(self.instance(source, bytes))
             size = self.call('PyBytes_Size', source)
             self.check_error(b.icmp_signed('<', size, I64(0)))
-            self.require(b.icmp_unsigned('==', length, size))
-            with b.if_then(self.truth(b.and_(self.get(POS), I64(7))), likely=False):
-                b.ret(I32(-5))
-            with b.if_then(b.icmp_unsigned('>=', length, I64(1 << 60)), likely=False):
-                b.ret(I32(-4))
-            buf, pos, _ = self.output(b.shl(length, I64(3)))
-            with b.if_then(self.truth(length)):
-                dest = b.gep(buf, [b.lshr(pos, I64(3))])
-                src = self.checked(self.call('PyBytes_AsString', source))
+            return size
+        if wire.type is WireType.INTEGER:
+            return self.unsigned(source, wire.bits)
+        missing = b.icmp_unsigned('==', source, self.ref(MISSING))
+        return self.unsigned(b.select(missing, self.ref(0), source), None)
+
+    def store_buffer(self, op, cell, number):
+        b = self.b
+        wire = op.wire
+        size = number if wire.type is WireType.BYTES else None
+        start, end = self.span(op, op.inputs[0], size)
+        if wire.type is WireType.BYTES:
+            with b.if_then(self.truth(number)):
+                buf = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
+                dest = b.gep(buf, [b.lshr(start, I64(3))])
+                src = self.checked(self.call('PyBytes_AsString', self.get_input(cell)))
                 copy = self.compiler.module.declare_intrinsic('llvm.memcpy', [PTR, PTR, I64])
-                b.call(copy, [dest, src, length, I1(0)])
-            self.write(cell, VALUE, length)
+                b.call(copy, [dest, src, number, I1(0)])
             return
-        width = self.width(wire, inputs)
+        width = b.sub(end, start)
         if wire.type in (WireType.PADDING, WireType.ALIGN):
-            source = b.select(b.icmp_unsigned('==', source, self.ref(MISSING)), self.ref(0), source)
-        number = self.unsigned(source, width)
-        self.write(cell, VALUE, number)
-        self.write_bits(width, self.byte_order(wire, number))
+            limit = b.shl(I64(1), b.and_(width, I64(63)))
+            fits = b.icmp_unsigned('<', number, limit)
+            self.require(b.or_(b.icmp_unsigned('>=', width, I64(64)), fits))
+        self.write_bits(start, width, self.byte_order(wire, number))

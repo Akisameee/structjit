@@ -49,8 +49,11 @@ class NativeModule:
         symbols,
         directory: Path,
         compiler_factory,
+        *,
+        speed_level: int | None = 3,
     ):
-        self.fingerprint = layout.fingerprint(PLATFORM)
+        platform = PLATFORM if speed_level is None else (*PLATFORM, speed_level)
+        self.fingerprint = layout.fingerprint(platform)
         name = 'StructEncode' if layout.encoding else 'StructSearch'
         self.path = directory / f'{name}-{self.fingerprint[:32]}.fpobj'
         record = cache.load(self.path, self.fingerprint, layout)
@@ -64,6 +67,14 @@ class NativeModule:
             self.ir = str(module)
             with llvm.parse_assembly(self.ir) as parsed:
                 parsed.verify()
+                if speed_level is not None:
+                    with (
+                        llvm.create_pipeline_tuning_options(speed_level=speed_level) as options,
+                        llvm.create_pass_builder(machine, options) as builder,
+                        builder.getModulePassManager() as passes,
+                    ):
+                        passes.run(parsed, builder)
+                    parsed.verify()
                 obj = machine.emit_object(parsed)
             keys = tuple(compiler.references)
             self.constants = tuple(map(layout.resolve, keys))

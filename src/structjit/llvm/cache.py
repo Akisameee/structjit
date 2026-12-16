@@ -13,9 +13,10 @@ from ..expr import MISSING, Expr
 from ..fields import Struct
 from ..ir import OpType
 from ..lower import bind_graph
+from ..optimizer import optimize_plans
 
 # Bump for incompatible code generation, reference recipes, or record layouts.
-ABI = 2
+ABI = 7
 _HEADER = struct.Struct('>II')
 _FIXED = {
     'missing': MISSING,
@@ -44,7 +45,7 @@ def _json(value):
 class Layout:
     """Number reachable graphs and resolve symbolic references in the current process."""
 
-    def __init__(self, root, encoding):
+    def __init__(self, root, encoding, *, optimize=True):
         self.root = root
         self.encoding = encoding
         self.plans = {}
@@ -62,6 +63,8 @@ class Layout:
             self.bindings[cls] = bound
             self.plans[cls] = bound.graph
             pending.extend(reversed(bound.children))
+        if optimize:
+            self.plans = optimize_plans(self.plans, self.bindings, root)
         self.classes = tuple(self.plans)
         self.signature = tuple(self._plan(cls) for cls in self.classes)
 
@@ -71,6 +74,8 @@ class Layout:
     def _expr(self, value):
         if isinstance(value, Expr):
             return 'expr', value._op, tuple(map(self._expr, value._args))
+        if type(value) is bytes:
+            return 'bytes', value.hex()
         if type(value) is list:
             return 'list', tuple(map(self._expr, value))
         if value is None or type(value) in (str, int, bool):
@@ -94,7 +99,7 @@ class Layout:
                 site = op.site
                 location = None if site is None else site.id
                 if op.type is OpType.ENTER:
-                    args = (site.role.name, site.index, site.name, site.has_default)
+                    args = (site.role.name, site.index, site.name, site.default_type.name)
                 else:
                     args = tuple(map(self._expr, op.inputs))
                 wire = op.wire
@@ -124,6 +129,8 @@ class Layout:
                 return self.classes[index]
             case 'field', index, field:
                 return self.plans[self.classes[index]].fields[field].name
+            case 'factory_key', site:
+                return site
             case 'default', index, site:
                 return self.bindings[self.classes[index]].defaults[site]
             case 'fixed', name:

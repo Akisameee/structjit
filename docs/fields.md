@@ -6,7 +6,7 @@
 
 - **Struct** 描述一个二进制结构。`fields` 是唯一的声明入口，按顺序紧密读写，无需指定偏移量。
 - **Field** 只保存 `name` 和 `node`。`'x' / UInt8` 产生不可变的 Field，其 `node` 引用 `UInt8`。组合时 Field 负责处理名称，运算委托给节点。
-- **Node** 保存操作、后置断言和默认值。`UInt`、`Int`、`Bytes`、`Padding` 和 `Align` 都是 Node 的子类。`UInt8 * MANY` 产生一个 `RepeatNode`，保存元素节点和重复范围。`ChoiceNode` 的每条边是有序的 `(condition, node)` 对。每个 Struct 类本身就是一个节点，进入子结构时使用独立的字段作用域。
+- **Node** 保存操作、后置断言、赋值和默认值。`UInt`、`Int`、`Bytes`、`Padding` 和 `Align` 都是 Node 的子类。`UInt8 * MANY` 产生一个 `RepeatNode`，保存元素节点和重复范围。`ChoiceNode` 的每条边是有序的 `(condition, node)` 对。每个 Struct 类本身就是一个节点，进入子结构时使用独立的字段作用域。
 - **Assert** 表示单个约束。独立 Assert 在 `Struct.fields` 中保留为 Assert，构图时直接生成条件边，不占字段槽。Padding 和 Align 也允许匿名。三者均不写入对象属性。
 - **Expr** 描述编解码时的计算。`this` 是符号上下文，`this.value` 引用当前结构的 `value` 字段，`this.header.flags` 引用嵌套字段。类定义阶段构建表达式树，运行时在搜索到该节点时求值。独立的 `value` 表示当前候选。
 
@@ -29,7 +29,7 @@
 
 - `'x' / A` 返回改名后的不可变描述，只覆盖最外层名称。原来的 A、被引用的 Struct 类和内部成员均不修改。`'x' / ('old' / UInt8)` 的结果叫 x。构造节点和追加约束时均不接受字段名。
 - 每次执行 `A | B` 时合并两边的名称。相同名称保留，一侧为 `None` 时取另一侧，两侧均为空时保留 `None`。两个不同的非空名称立即报错。外层 `/` 无法修复已经失败的内层运算。
-- `@`、`&`、比较约束和重复保留输出名。Choice 与 Repeat 内部的候选和元素可以匿名。引用 Struct 类时也需要通过 `/` 命名，Python 类名不自动用作字段名。每个 Struct 定义完成时检查其直接 `fields`，要求所有输出项有名称，且同一层不重名。子结构递归遵守同样的规则。Assert、Empty、Padding 和 Align 不产生属性，无需命名。
+- `@`、`&`、比较约束和重复保留输出名。Choice 与 Repeat 内部的候选和元素可以匿名。引用 Struct 类时也需要通过 `/` 命名，Python 类名不自动用作字段名。每个 Struct 定义完成时检查其直接 `fields`，要求所有输出项有名称，且同一层不重名。子结构递归遵守同样的规则。声明时自动收集当前类和基类的属性名。字段声明及构造参数都不能覆盖这些名称，包括 `encode`、`decode`、`fields` 和用户自定义方法。Assert、Empty、Padding 和 Align 不产生属性，无需命名。
 - `'length' / UInt16 @ p | UInt8` 的求值顺序是 `(('length' / UInt16) @ p) | UInt8`，合并后整个选择叫 length。命名规则不会改变文法分组。`'items' / (A | B) * MANY` 重复整个选择，`'items' / A | B * MANY` 只在右侧重复 B。
 
 ## Field 文法
@@ -38,6 +38,7 @@
 
 | 声明 | 语义 |
 |---|---|
+| `A << x` | 等价于 `assign=x`。缺失时计算，有值时校验 |
 | `A + B` | 依次处理两者，可以对整个组合施加条件 |
 | `A \| B` | 按声明顺序搜索，遇到条件为真的直接候选时锁定该分支 |
 | `A @ p` | 等价于 `when=p`。条件为假时跳过 A，继续检查下一候选。单独使用时允许缺席 |
@@ -109,6 +110,102 @@
 
 `(A | B) @ p` 控制整个组合的出现，与 `A @ p | B` 的作用域不同。多处无条件选择可能增加搜索开销。多个解释都合法时，结果取决于声明顺序，协议应提供足够的判别信息。见[相同字节对应不同输入的例子](implementation.md)。
 
+### 默认值、赋值与回填
+
+| 声明 | 编码时省略 | 显式给值或从报文读到值 |
+|---|---|---|
+| `UInt8(default=7)` | 使用 7 | 接受其他有效值 |
+| `(UInt8 * MANY)(default_factory=list)` | 每个实例创建独立的空列表 | 直接使用传入值 |
+| `UInt8 == 7` 或 `UInt8(eq=7)` | 缺少输入，当前路径失败 | 必须为 7 |
+| `UInt8 << 7` 或 `UInt8(assign=7)` | 写入 7 | 必须为 7 |
+| `UInt8 << sizeof(this.data)` | 写入 data 实际占用的字节数 | 必须等于这个字节数 |
+| `UInt8 << bitsizeof(this.data)` | 写入 data 实际占用的位数 | 必须等于这个位数 |
+| `UInt8 << branchof(this.item)` | 写入 item 选中的分支编号 | 必须等于这个编号 |
+| `UInt8 << countof(this.items)` | 写入 items 的元素个数 | 必须等于这个个数 |
+
+同一节点只能赋值一次，`default=`、`default_factory=` 与 `assign=`（或 `<<`）互斥。直接字段的默认值在构造时可见。赋值在编解码期间生效，编码不会把计算结果写回输入对象。省略指未提供该字段，显式传入的 `None` 仍是输入。检查不通过只淘汰当前路径。所有路径都失败才抛出 `EncodeError` 或 `DecodeError`。
+
+`default=` 复用给定的对象。列表等可变值使用无参工厂，以免实例之间共享对象。
+
+```python
+from structjit import MANY, Struct, UInt8
+
+
+class Batch(Struct):
+    fields = ['items' / (UInt8 * MANY)(default_factory=list)]
+
+
+a, b = Batch(), Batch()
+a.items.append(42)
+assert b.items == []
+assert bytes(a) == b'*'
+```
+
+直接字段在构造实例时按需调用工厂。显式传值（包括 None）和解码都不会调用工厂。对于分支内的默认值和直接传给编码器的映射，仅在需要缺失的输入时求值。一次 Struct 搜索内，同一声明位置的前向计数、实际编码和回溯共享结果。每次进入新的子结构都会建立独立的作用域。工厂异常直接传播。
+
+```python
+from structjit import Bytes, Struct, UInt8, UInt16, countof, sizeof, this
+
+
+class Block(Struct):
+    fields = [
+        'magic' / Bytes(2) << b'SJ',
+        'count' / UInt8 << countof(this.items),
+        'size' / UInt16 << sizeof(this.items),
+        'items' / ((UInt8 | UInt16) * this.count)[this.size],
+    ]
+
+
+obj = Block(items=[1, 258])
+raw = bytes(obj)
+assert raw == bytes.fromhex('53 4a 02 00 03 01 01 02')
+assert Block.decode(raw).size == 3
+```
+
+`countof` 读取直接 Repeat 字段的元素数。一次性迭代器和实际编码共享同一份快照。`sizeof` 读取同一 Struct 中具名字段在当前路径上占用的字节数，包含嵌套结构内部的填充。若该字段占用的位数不能被 8 整除，当前候选失败。
+
+`bitsizeof(this.items)` 返回该路径上 items 的实际位数，适合非整字节字段。两种长度函数也能直接接收定长整数、定长 Bytes 或定长 Padding 声明，立即返回 Python 整数。例如 `bitsizeof(UInt(13))` 为 13，`sizeof(UInt16)` 为 2。`sizeof(UInt(13))` 在声明时抛出 `ValueError`，不会向上取整。动态声明应通过 `this.field` 查询已选候选。
+
+上例中元素数提前可知，元素宽度要等到分支选定才知道。编码先为 size 留出 16 位，items 每产生一个候选就计算实际长度、检查显式输入和取值范围，再覆盖这 16 位。外层回溯可以再次改变元素宽度。直接的 `Bytes(this.length)` 配合 `'length' / UInt8 << sizeof(this.data)` 时，可先从输入字节串得到长度，无需占位。
+
+`branchof` 读取具名 Choice 字段实际走过的分支编号，从 0 开始按声明顺序编号，包含隐式 Empty 分支。例如 `UInt8 * OPTIONAL` 在字段存在时为 0，缺席时为 1。它只读取最外层选择，不能直接查询 Repeat 内某次迭代的分支。这些函数都可用于赋值、条件和断言，回溯时读取新路径的结果。
+
+```python
+from structjit import Struct, UInt8, UInt16, branchof, this
+
+
+class Tagged(Struct):
+    fields = [
+        'tag' / UInt8 << branchof(this.number),
+        'number' / UInt8 | UInt16,
+    ]
+
+
+assert bytes(Tagged(number=258)) == bytes.fromhex('01 01 02')
+assert Tagged.decode(bytes.fromhex('01 00 07')).number == 7
+```
+
+整数赋值接受常量和表达式，Bytes 赋值接受字节串常量。引用后续字段的赋值可放在具名整数或其直接 Choice 分支上。每个嵌套 Struct 有自己的作用域。赋值右侧不能读取自身候选 `value` 或游标 `pos`。需要延迟的值检查不能同时依赖游标位置。编码若在回填前就要读取尚未确定的值，构图会报错，例如用 `sizeof(this.items)` 计算 n 又要求 `UInt8 * this.n`。需要元素数时用 `countof(this.items)`。
+
+多级赋值按依赖就绪顺序计算。例如下面的 b 先由 c 得到，然后 a 才能使用 b。输入对象不会被改写。
+
+```python
+class Chain(Struct):
+    fields = [
+        'a' / UInt8 << (this.b + 1),
+        'b' / UInt8 << (this.c + 1),
+        'c' / UInt8,
+    ]
+
+
+assert bytes(Chain(c=7)) == bytes([9, 8, 7])
+assert bytes(Chain(a=9, c=7)) == bytes([9, 8, 7])
+```
+
+显式传入 a 时，校验其与计算结果相等。编码构图要求赋值依赖无环，传入 a 也不会解除相互依赖。解码时则可以直接从报文读取各字段并交叉校验。
+
+`<<` 的含义取决于左操作数。`'tag' / UInt8 << ((this.kind << 1) | 1)` 的外层是字段赋值，内层是整数左移。位运算组合、分支与条件建议用括号明确作用范围，例如 `(UInt8 << 1) @ this.flags`。
+
 ### 比较与匹配
 
 | 运算符 | 参数 | 约束 |
@@ -120,7 +217,7 @@
 | `A > x` | `gt=x` | 大于 |
 | `A >= x` | `ge=x` | 大于等于 |
 
-右侧可以是常量或 Expr。固定常量的 `eq` 兼有写入常量和验证的作用，构造时允许省略，显式传入矛盾值则不能匹配。表达式右值暂按约束处理。`default` 仅提供缺省值，允许调用者覆盖。
+右侧可以是常量或 Expr。所有比较都只检查候选值。依赖旧版 `UInt8 == 7` 自动补值的声明应改用 `UInt8 << 7`。
 
 比较有一个例外。两侧都是 Field 或 Node 时，`==` 和 `!=` 返回结构相等性的 Python 布尔值，使字段列表的 `in` 和 `index` 可用。比较两个字段的运行时值应写 `this.a == this.b`，给字段附加约束可写 `'b' / UInt8 == this.a`。
 
@@ -151,6 +248,7 @@
 | `when`、`Bytes` 的读取长度、重复次数 | 当前路径上先前已取得的值 |
 | `match` 和比较约束 | 上述值以及当前候选值 |
 | `min_len`、`max_len` | 所附节点的候选结束时已取得的值。Struct 自身的约束可以引用自身成员 |
+| `assign` 或 `<<` | 同一结构内的字段及其测量值，允许在依赖就绪时回填 |
 | 显式 `Assert(expr)` | 当前路径执行到该位置时已取得的值 |
 | 子结构中的 `this` | 当前子结构的字段，每个重复元素拥有独立作用域 |
 
@@ -184,11 +282,17 @@ assert bytes(Row(values=[1, 2, 256])) == raw
 
 `i` 的作用域限于当前 Struct 内最近一层普通 Repeat 的元素。Choice 和 `OPTIONAL` 沿用外层下标。独立子 Struct 不继承调用方的下标，但在调用处添加的约束仍在父层求值。循环体外的 `i` 在 Python 求值时触发 `NameError`，LLVM 在编译时拒绝这种引用。字段名 `this.i` 与下标相互独立。
 
+## 表达式的类型
+
+构图时，[类型推导器](../src/structjit/inference.py) 根据当前 Struct 和候选节点推导表达式的结果。相同的 `value` 用在 UInt8 上表示整数，用在 Bytes 上表示字节串。Choice 合并各分支的可能类型，包括隐式 Empty 的 None。推导支持嵌套字段、列表元素、比较、算术、位运算、游标和长度引用，不执行用户代码。
+
+字节串长度、重复次数、填充位数、对齐单位、长度上下限和整数赋值都要求整数。比较产生布尔值，例如 `Bytes(this.flag == 1)` 在构图时抛出 TypeError。若意图是根据标志决定是否读取一个字节，应使用 `Bytes(1) @ (this.flag == 1)`。整数掩码仍可用作条件。未知引用或包含整数的联合类型保留到具体路径处理。类型推导不会扩展 LLVM 已支持的运算范围。
+
 ## Assert、位置和填充
 
 `Assert(expr)` 在声明位置求值，成功时不移动游标，条件为假时当前路径失败，按通常规则回溯。表达式引用未定义的值时直接报告求值错误。`match` 仍接收 Expr，内部在该候选值可用时执行相同的断言逻辑。
 
-**位置**　`pos.bits` 是只读 Expr，表示当前游标相对当前 Struct 起点已前进的位数。进入子结构时从零计算，返回父结构后按父级起点计算，回溯时随候选位置恢复。结构末尾写 `Assert(pos.bits == this.size * 8)` 与在该结构声明 `min_len = max_len = this.size` 的长度检查等价。字段自身的长度检查另用该字段的起点。
+**位置**　`pos` 是只读 Expr，表示当前游标相对当前 Struct 起点已前进的位数。保留 `pos.bits` 作为 `pos` 的别名。进入子结构时从零计算，返回父结构后按父级起点计算，回溯时随候选位置恢复。结构末尾写 `Assert(pos == this.size * 8)` 与在该结构声明 `min_len = max_len = this.size` 的长度检查等价。字段自身的长度检查另用该字段的起点。
 
 **游标操作**。`Padding(n)` 向前移动 n 位。`Align(n)` 相对当前 Struct 起点对齐到 n 字节的整数倍，已对齐时位置不变。两者均不产生属性。默认跳过内容，编码填零。若写 `Padding(4) == 0` 或 `Align(4) == 0`，解析出的无符号整数会交给通用的节点断言逻辑。跳过的位计入结构长度。若目标位置超过缓冲区边界，当前候选失败。
 
@@ -199,7 +303,7 @@ class HeaderWithPadding(Struct):
         Padding(2),
         'mode' / UInt(3),
         Align(4),
-        Assert(pos.bits == 32),
+        Assert(pos == 32),
     ]
 ```
 
@@ -211,7 +315,7 @@ class HeaderWithPadding(Struct):
 2. 解码按声明顺序找第一个**完整匹配**。重复优先多读，必要时为后续字段退让。后续失败时可退回先前的有序选择，但不能推翻仍然成立的条件分派。所有合法路径均失败才报告解码错误。内存分配失败等运行时异常直接传播。
 3. 结构走完就产生一个结果及其结束位置。顶层 `decode` 和 `decode_into` 只接受消费全部输入的结果，遇到局部结果时继续请求下一项。嵌套从当前位置开始，向父结构返回实际消耗量。处理有明确边界的块时不能越界读取。匹配失败不得向已有目标对象提交临时结果。
 4. 编码遵守条件分派，在有序选择中按声明顺序尝试能容纳输入且满足约束的分支，显式的长度和数量必须与输入相符。文法有歧义时，完整匹配不保证往返一致。暂不引入外部 `Selection`。
-5. `bytes(obj)` 与 `obj.encode()` 等价。可以给嵌套字段传子对象或字段映射。无条件字段的常量和默认值在构造时填入。条件字段的缺省值在编码时选中该分支后才生效，未选中时传非空值会导致匹配失败。
+5. `bytes(obj)` 与 `obj.encode()` 等价。可以给嵌套字段传子对象或字段映射。无条件字段的 `default=` 在构造时填入。`<<` 声明的常量和计算值只在编码时补入输出。条件字段的缺省值在编码时选中该分支后才生效，未选中时传非空值会导致匹配失败。
 
 ## 示例
 
@@ -303,14 +407,14 @@ assert bytes(block) == raw
 ```python
 class ShortRecord(Struct):
     fields = [
-        'kind' / UInt8 == 1,
+        'kind' / UInt8 << 1,
         'value' / UInt8,
     ]
 
 
 class LongRecord(Struct):
     fields = [
-        'kind' / UInt8 == 2,
+        'kind' / UInt8 << 2,
         'value' / UInt16,
     ]
 

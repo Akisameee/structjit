@@ -55,6 +55,9 @@ class Field(ComparisonMixin):
     def __mul__(self, count):
         return Field(self.name, self.node * count)
 
+    def __lshift__(self, expression):
+        return Field(self.name, self.node << expression)
+
     def __matmul__(self, condition):
         return Field(self.name, self.node @ condition)
 
@@ -90,8 +93,11 @@ def _bind(node):
     """Give each complete anonymous + layout one result type."""
     if isinstance(node, InlineNode):
         cls = type('Inline', (Struct,), {'fields': node.fields})
-        if node.assertions or node.default is not MISSING:
-            return StructRefNode(cls, assertions=node.assertions, default=node.default)
+        if node.assertions or node.has_default:
+            return StructRefNode(
+                cls, assertions=node.assertions,
+                default=node.default, default_factory=node.default_factory,
+            )
         return cls
     if isinstance(node, ChoiceNode):
         branches = tuple(
@@ -114,6 +120,9 @@ class Struct(metaclass=StructNode):
     fields = ()
     min_len = max_len = None
     _bounds = ()
+    _reserved_names = frozenset()
+    _encoder = _decoder = None
+    _encode_graph = _decode_graph = None
 
     def __init_subclass__(cls):
         super().__init_subclass__()
@@ -121,6 +130,11 @@ class Struct(metaclass=StructNode):
             raise TypeError(f'{cls.__name__}: declare fields instead of layers')
         fields = []
         names = set()
+        cls._reserved_names = frozenset(
+            name
+            for base in cls.__mro__
+            for name in vars(base)
+        )
         for item in cls.fields:
             if isinstance(item, Assert):
                 fields.append(item)
@@ -132,6 +146,8 @@ class Struct(metaclass=StructNode):
                     raise ValueError('cursor operations cannot have names')
             elif not isinstance(name, str) or not name.isidentifier() or name in names:
                 raise ValueError(f'{cls.__name__}: invalid or duplicate name {name!r}')
+            elif name in cls._reserved_names:
+                raise ValueError(f'{cls.__name__}: field {name!r} conflicts with a class attribute')
             else:
                 names.add(name)
             fields.append(Field(name, _bind(field.node)))
@@ -140,11 +156,19 @@ class Struct(metaclass=StructNode):
         # Never inherit a parent's compiled layout, even if it is decorated later.
         cls._encoder = cls._decoder = None
 
-    def __init__(self, **kwargs):
-        for field in type(self).fields:
+    def __init__(self, /, **kwargs):
+        cls = type(self)
+        if not cls._reserved_names.isdisjoint(kwargs):
+            name = next(key for key in kwargs if key in cls._reserved_names)
+            raise TypeError(f'{cls.__name__}: argument {name!r} conflicts with a class attribute')
+        for field in cls.fields:
             if isinstance(field, Assert):
                 continue
-            if field.name is not None and field.node.default is not MISSING:
+            if field.name is None or field.name in kwargs:
+                continue
+            if field.node.default_factory is not MISSING:
+                setattr(self, field.name, field.node.default_factory())
+            elif field.node.default is not MISSING:
                 setattr(self, field.name, field.node.default)
         vars(self).update(kwargs)
 

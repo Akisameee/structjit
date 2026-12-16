@@ -8,6 +8,10 @@ from unittest.mock import patch
 
 from structjit import Struct, UInt, UInt8, UInt16, this
 from structjit.llvm import compile_decoder, compile_encoder
+from structjit.llvm.cache import Layout
+from structjit.llvm.compiler import Compiler
+from structjit.llvm.emitter import API, ENCODE_API
+from structjit.llvm.jit import NativeModule
 
 
 class CacheTests(TestCase):
@@ -16,10 +20,37 @@ class CacheTests(TestCase):
         self.addCleanup(cache.cleanup)
         self.directory = Path(cache.name)
 
+    def test_llvm_pipelines_use_separate_cache_entries(self):
+        class Packet(Struct):
+            fields = ['n' / UInt8, 'items' / ((UInt8 | UInt16) * 2)[this.n]]
+
+        obj = Packet(n=3, items=[1, 2])
+        raw = b'\x03\x01\x00\x02'
+        for encoding in (False, True):
+            layout = Layout(Packet, encoding)
+            symbols = API | ENCODE_API if encoding else API
+            paths = {}
+            for level in (None, 1, 2, 3):
+                for warm in (False, True):
+                    module = NativeModule(
+                        layout, symbols, self.directory, Compiler, speed_level=level,
+                    )
+                    self.assertEqual(module.hit, warm)
+                    paths[level] = module.path
+                    if encoding:
+                        self.assertEqual(module.function('encode')(obj), raw)
+                    else:
+                        self.assertEqual(vars(module.function('decode')(raw)), vars(obj))
+
+            compile_fn = compile_encoder if encoding else compile_decoder
+            default = compile_fn(Packet, directory=self.directory).native
+            self.assertTrue(default.hit)
+            self.assertEqual(default.path, paths[3])
+
     def test_hit_skips_compiler_and_rebinds_in_another_process(self):
         script = """
 import sys
-from structjit import DecodeError, Struct, UInt8, UInt16, sjit, this
+from structjit import DecodeError, Struct, UInt8, UInt16, countof, sizeof, sjit, this
 from structjit.llvm import compiler
 from llvmlite import binding as llvm
 
@@ -37,27 +68,44 @@ def make():
         fields = [
             'a' / UInt8(default=7),
             'b' / UInt8(default=8 if warm else 7),
+            'c' / UInt8(default_factory=lambda: 44 if warm else 33),
             'n' / UInt8 | UInt16,
         ]
 
     @sjit
     class Frame(Struct):
         fields = [
-            'count' / UInt8,
+            'count' / UInt8 << countof(this.items),
+            'size' / UInt8 << sizeof(this.items),
             'items' / Child * this.count,
-            'end' / UInt8 == 255,
+            'end' / UInt8 << 255,
         ]
 
     return Child, Frame
 
 
 Child, Frame = make()
-for codec in (Frame._encoder, Frame._decoder):
+
+@sjit
+class Measured(Struct):
+    fields = [
+        'n' / UInt8 << sizeof(this.items),
+        'items' / (UInt8 | UInt16) * 3,
+        'a' / UInt8 << (this.b + 1),
+        'b' / UInt8 << (this.c + 1),
+        'c' / UInt8,
+    ]
+
+for codec in (Frame._encoder, Frame._decoder, Measured._encoder, Measured._decoder):
     assert codec.native.hit == warm
     assert 'switch i64' in codec.native.ir
     print(codec.native.path.name)
-raw = bytes([1, 7, 8 if warm else 7, 1, 2, 255])
-assert bytes(Frame(count=1, items=[{'n': 258}])) == raw
+record = Measured(n=6, items=[1, 2, 3], c=7)
+wire = bytes([6, 0, 1, 0, 2, 0, 3, 9, 8, 7])
+assert bytes(record) == wire and Measured.decode(wire).a == 9
+assert bytes(Measured(items=[1, 2, 3], c=7)) == bytes([3, 1, 2, 3, 9, 8, 7])
+raw = bytes([1, 5, 7, 8 if warm else 7, 44 if warm else 33, 1, 2, 255])
+assert bytes(Frame(items=[{'n': 258}])) == raw
 obj = Frame.decode(raw)
 assert type(obj) is Frame and type(obj.items[0]) is Child
 assert obj.items[0].n == 258 and bytes(obj) == raw

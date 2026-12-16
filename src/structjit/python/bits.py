@@ -9,13 +9,15 @@ def read(data, start, end):
 
 
 def write(data, start, end, number):
-    # Keep only the prefix before the cursor. A failed longer path may have
-    # written arbitrary bits, including in the byte straddling this position.
-    first, offset = divmod(start, 8)
-    if offset:
-        prefix = data[first] >> (8 - offset)
-        number |= prefix << (end - start)
-    data[first:] = (number << (-end % 8)).to_bytes((end + 7) // 8 - first)
+    """Replace just this span, including on a retry or a deferred write."""
+    if start % 8 == end % 8 == 0:
+        data[start // 8:end // 8] = number.to_bytes((end - start) // 8)
+        return
+    first, stop = start // 8, (end + 7) // 8
+    shift = -end % 8
+    mask = ((1 << (end - start)) - 1) << shift
+    old = int.from_bytes(data[first:stop])
+    data[first:stop] = ((old & ~mask) | (number << shift)).to_bytes(stop - first)
 
 
 def little_wire(number, width):

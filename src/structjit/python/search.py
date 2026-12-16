@@ -5,8 +5,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from ..errors import DecodeError, EncodeError
-from ..expr import MISSING, evaluate
-from ..ir import OpType, Role, WireType
+from ..expr import MISSING, Expr, evaluate
+from ..ir import DefaultType, OpType, Role, WireType
 from ..lower import bind_graph
 from .bits import little_wire, read, unpack, write
 
@@ -16,10 +16,14 @@ class _Cell:
     start: int
     source: object
     parent: object = None
-    value: object = MISSING
+    value: object = 0
     lower: int = 0
     upper: int | None = None
     floor: int = 0
+    records: list | None = None
+    generated: dict | None = None
+    branch: int = 0
+    width: int | None = None
 
 
 @dataclass(slots=True)
@@ -71,6 +75,17 @@ class _Context:
     def pending(self):
         return self.stack_size > self.cell.floor
 
+    def field_size(self, index, following, *, bits):
+        records = self.base.records
+        end = self.at if following is None else records[following].start
+        width = end - records[index].start
+        if bits:
+            return width
+        size, tail = divmod(width, 8)
+        if tail:
+            raise _RejectCandidate
+        return size
+
     def index(self, depth):
         item = self.cell
         for _ in range(depth):
@@ -85,6 +100,10 @@ class _Checkpoint:
     block: int
     edge: int
     undo: int
+
+
+class _RejectCandidate(Exception):
+    pass
 
 
 class Search:
@@ -134,6 +153,7 @@ class Search:
                 base.source = vars(base.source)
             elif not isinstance(base.source, Mapping):
                 return False
+        base.records = [None] * len(plan.graph.fields)
         base.floor = len(self.stack)
         base.value = plan.root.__new__(plan.root)
         return True
@@ -168,7 +188,10 @@ class Search:
                     if op.type in (OpType.CALL, OpType.RESUME):
                         call = op
                         break
-                    cell = self.execute(op, cell, base, plan)
+                    try:
+                        cell = self.execute(op, cell, base, plan)
+                    except _RejectCandidate:
+                        cell = None
                     if cell is None:
                         break
                 if cell is None:
@@ -189,8 +212,11 @@ class Search:
             resume = True
             for i in range(first, len(edges)):
                 edge = edges[i]
-                if edge.guard is not None and not self.eval(edge.guard, cell, base):
-                    continue
+                try:
+                    if edge.guard is not None and not self.eval(edge.guard, cell, base):
+                        continue
+                except _RejectCandidate:
+                    break
                 if not edge.commit and i + 1 < len(edges):
                     self.stack.append(_Checkpoint(self.at, cell, pc, i + 1, len(self.undo)))
                 pc = edge.target
@@ -211,8 +237,13 @@ class Search:
                     source = cell.source[len(cell.value)]
                 else:
                     source = cell.source
-                if source is MISSING and site.has_default:
-                    source = plan.defaults[site.id]
+                if source is MISSING:
+                    source = self.default(site, base, plan)
+            if site.role is Role.FIELD:
+                # The owning Struct is already the active base. Avoid a parent cycle.
+                record = _Cell(self.at, source)
+                base.records[site.index] = record
+                return record
             return _Cell(self.at, source, cell)
 
         if kind is OpType.LEAVE:
@@ -221,7 +252,9 @@ class Search:
                 name = site.name
                 if name is not None:
                     self.store(vars(base.value), name, cell.value)
-            elif site.role is Role.BRANCH:
+                return base
+            if site.role is Role.BRANCH:
+                parent.branch = site.index
                 parent.value = cell.value
             else:
                 if self.stack:
@@ -229,9 +262,16 @@ class Search:
                 parent.value.append(cell.value)
             return parent
 
-        if kind in (OpType.READ, OpType.WRITE):
-            if not self.primitive(op.wire, op.inputs, cell, base):
-                return None
+        if kind is OpType.SET:
+            self.assign(op, cell, base, plan)
+        elif kind is OpType.ADVANCE:
+            width = cell.width
+            if width is None:
+                width = self.bit_width(op.wire.width(op.inputs), cell, base)
+                if width < 0:
+                    raise _RejectCandidate
+                self.ensure(self.at + width)
+            self.advance(width)
         elif kind is OpType.INIT:
             low, high = op.inputs
             cell.lower = self.size(low, cell, base)
@@ -252,6 +292,37 @@ class Search:
             raise NotImplementedError(kind)
         return cell
 
+    @staticmethod
+    def default(site, base, plan):
+        if site.default_type is DefaultType.NONE:
+            return MISSING
+        fallback = plan.defaults[site.id]
+        if site.default_type is DefaultType.VALUE:
+            return fallback
+        if base.generated is None:
+            base.generated = {}
+        if site.id not in base.generated:
+            base.generated[site.id] = fallback()
+        return base.generated[site.id]
+
+    def prepare(self, expr, base, plan):
+        if not isinstance(expr, Expr):
+            return expr
+        if expr._op in ('input_size', 'input_count'):
+            index, name = expr._args
+            site = plan.graph.fields[index]
+            source = base.source.get(name, MISSING)
+            if source is MISSING:
+                source = self.default(site, base, plan)
+            if expr._op == 'input_size':
+                if not isinstance(source, bytes):
+                    raise _RejectCandidate
+                return len(source)
+            if not isinstance(source, Iterable) or isinstance(source, (str, Mapping)):
+                raise _RejectCandidate
+            return len(self.sequence(source))
+        return Expr(expr._op, tuple(self.prepare(arg, base, plan) for arg in expr._args))
+
     def eval(self, expr, cell, base):
         return evaluate(expr, _Context(base, cell, self.at, len(self.stack)))
 
@@ -261,64 +332,104 @@ class Search:
             raise TypeError(f'{expr!r} must yield an integer')
         return result
 
-    def advance(self, width):
-        end = self.at + width
-        if width < 0 or (not self.encoding and end > len(self.data) * 8):
-            return False
-        self.at = end
-        self.furthest = max(self.furthest, end)
-        return True
+    def bit_width(self, width, cell, base):
+        if isinstance(width, Expr) and width._op == 'byte_bits':
+            return self.size(width._args[0], cell, base) * 8
+        if isinstance(width, Expr) and width._op == 'align_bits':
+            unit = self.size(width._args[0], cell, base)
+            if unit <= 0:
+                raise _RejectCandidate
+            return (base.start - self.at) % (unit * 8)
+        return self.size(width, cell, base)
 
-    def primitive(self, wire, inputs, cell, base):
-        start, source = cell.start, cell.source
-        if wire.type is WireType.EMPTY:
-            cell.value = None
-            return not self.encoding or source is MISSING or source is None
-        if wire.type is WireType.INTEGER:
-            if not self.advance(wire.bits):
-                return False
+    def ensure(self, end):
+        if end > len(self.data) * 8:
             if not self.encoding:
-                cell.value = unpack(self.data, start, self.at, wire.endian)
-                if wire.signed and cell.value >= 1 << (wire.bits - 1):
-                    cell.value -= 1 << wire.bits
-                return True
-            bound = 1 << (wire.bits - wire.signed)
-            low = -bound if wire.signed else 0
-            if not isinstance(source, int) or not low <= source < bound:
-                return False
-            cell.value = source
-            number = source % (1 << wire.bits)
-            if wire.endian == 'little':
-                number = little_wire(number, wire.bits)
-        elif wire.type is WireType.BYTES:
-            length = self.size(inputs[0], cell, base)
-            if not self.advance(8 * length):
-                return False
-            if not self.encoding:
-                chunk = read(self.data, start, self.at)
-                cell.value = chunk if isinstance(chunk, bytes) else chunk.to_bytes(length)
-                return True
-            if not isinstance(source, bytes) or len(source) != length:
-                return False
-            cell.value = source
-            number = int.from_bytes(source)
+                raise _RejectCandidate
+            self.data.extend(bytes((end + 7) // 8 - len(self.data)))
+
+    def advance(self, width):
+        self.at += width
+        self.furthest = max(self.furthest, self.at)
+
+    def span(self, expr, cell, base):
+        offset, length = expr._args
+        start = self.at if offset._op == 'pos' else base.start + self.size(offset, cell, base)
+        width = self.bit_width(length, cell, base)
+        if start < base.start or width < 0:
+            raise _RejectCandidate
+        if offset._op == 'pos':
+            cell.width = width
+        elif start + width > self.at:
+            raise _RejectCandidate
+        return start, start + width
+
+    def assign(self, op, cell, base, plan):
+        site, wire = op.site, op.wire
+        dest, source = op.inputs
+        target = base.records[site.index] if site.role is Role.FIELD else cell
+        if dest._op == 'buffer':
+            start, end = self.span(dest, cell, base)
+            data = target.value if source._op == 'value' else self.eval(source, cell, base)
+            self.store_buffer(wire, start, end, data)
+            return
+        if source._op == 'buffer':
+            start, end = self.span(source, cell, base)
+            self.ensure(end)
+            result = self.load_buffer(wire, start, end)
+        elif source._op == 'input':
+            result = target.source
+            if wire.type is WireType.EMPTY:
+                if result is not MISSING and result is not None:
+                    raise _RejectCandidate
+                result = None
+            elif wire.type in (WireType.PADDING, WireType.ALIGN) and result is MISSING:
+                result = 0
+        elif source._op == 'assigned':
+            result = self.eval(self.prepare(source._args[0], base, plan), cell, base)
+            supplied = target.source
+            if supplied is not MISSING and (not isinstance(supplied, int) or supplied != result):
+                raise _RejectCandidate
         else:
-            width = self.size(inputs[0], cell, base)
-            if wire.type is WireType.ALIGN:
-                if width <= 0:
-                    return False
-                width = (base.start - start) % (width * 8)
-            if not self.advance(width):
-                return False
-            if not self.encoding:
-                cell.value = unpack(self.data, start, self.at) if wire.checked else 0
-                return True
-            number = 0 if source is MISSING else source
-            if not isinstance(number, int) or number < 0 or number.bit_length() > width:
-                return False
-            cell.value = number
-        write(self.data, start, self.at, number)
-        return True
+            result = self.eval(source, cell, base)
+        target.value = result
+        if target is not cell:
+            # LEAVE has already published the earlier field.
+            vars(base.value)[site.name] = result
+
+    def load_buffer(self, wire, start, end):
+        if wire.type is WireType.BYTES:
+            chunk = read(self.data, start, end)
+            return chunk if isinstance(chunk, bytes) else chunk.to_bytes((end - start) // 8)
+        number = unpack(self.data, start, end, wire.endian)
+        if wire.signed and number >= 1 << (wire.bits - 1):
+            number -= 1 << wire.bits
+        return number
+
+    def store_buffer(self, wire, start, end, data):
+        width = end - start
+        if wire.type is WireType.BYTES:
+            if not isinstance(data, bytes) or len(data) * 8 != width:
+                raise _RejectCandidate
+            self.ensure(end)
+            if start % 8 == 0:
+                self.data[start // 8:end // 8] = data
+                return
+            data = int.from_bytes(data)
+        else:
+            if not isinstance(data, int):
+                raise _RejectCandidate
+            if wire.signed:
+                limit = 1 << (width - 1)
+                if not -limit <= data < limit:
+                    raise _RejectCandidate
+                data %= 1 << width
+            elif data < 0 or data.bit_length() > width:
+                raise _RejectCandidate
+            if wire.endian == 'little':
+                data = little_wire(data, width)
+            self.ensure(end)
+        write(self.data, start, end, data)
 
     def sequence(self, supplied):
         key = id(supplied)

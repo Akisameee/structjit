@@ -7,22 +7,24 @@
 在 `Struct.fields` 里用 `'名称' / 节点` 声明字段。`UInt8` 是可复用的 `UInt(8)` 实例，`UInt8(gt=0)` 会创建带约束的新节点。字段名统一写在 `/` 左侧。
 
 ```python
-from structjit import Bytes, Struct, UInt8, this
+from structjit import Bytes, Struct, UInt8, sizeof, this
 
 
 class TLV(Struct):
     fields = [
         'kind' / UInt8,
-        'length' / UInt8,
+        'length' / UInt8 << sizeof(this.data),
         'data' / Bytes(this.length),
     ]
 
 
-raw = bytes(TLV(kind=1, length=3, data=b'abc'))
+raw = bytes(TLV(kind=1, data=b'abc'))
 assert raw == bytes.fromhex('01 03 61 62 63')
 assert TLV.decode(raw).data == b'abc'
 print(TLV.tree())
 ```
+
+上例的 `length` 由 `<<` 声明。编码时省略它就按数据长度写入，显式传入时必须等于实际长度。解码时用读到的长度读取数据并校验。`UInt8 << 7` 同样可以写入固定值。`UInt8 == 7` 只校验，`UInt8(default=7)` 提供可覆盖的默认值。详见[字段赋值](docs/fields.md#默认值赋值与回填)。
 
 结构类本身也能作为节点。`'item' / TLV` 直接引用 `TLV`，`'items' / TLV * 2` 连续读写两个 TLV。`TLV(...)` 创建的是数据对象。若要展开复用已有字段，写 `fields = [*Header.fields, 'payload' / Bytes(this.length)]`。
 
@@ -51,11 +53,11 @@ from structjit.llvm import compile_decoder, compile_encoder
 
 encoder = compile_encoder(TLV)
 decoder = compile_decoder(TLV)
-assert encoder.encode(TLV(kind=1, length=3, data=b'abc')) == raw
+assert encoder.encode(TLV(kind=1, data=b'abc')) == raw
 assert decoder.decode(raw).data == b'abc'
 ```
 
-编译入口只支持部分字段和表达式。显式传入长度和计数，编码器不会自动回填。详细限制和缓存位置见 [LLVM 编解码器](docs/llvm-search.md)。
+编译入口只支持部分字段和表达式。长度与计数需要用 `<<` 或 `assign=` 声明计算方式，框架不会从约束反推赋值。详细限制和缓存位置见 [LLVM 编解码器](docs/llvm-search.md)。
 
 ## 运行示例和测试
 
@@ -65,6 +67,8 @@ assert decoder.decode(raw).data == b'abc'
 uv run --locked python examples/search.py
 uv run --locked python examples/backtrack.py
 uv run --locked python examples/llvm_decode.py
+uv run --locked python benchmarks/constraints.py
+uv run --locked python benchmarks/llvm_passes.py
 uv run --locked python -X dev -m unittest discover -s tests -v
 ```
 
@@ -76,9 +80,13 @@ uv run --locked python -X dev -m unittest discover -s tests -v
 | [nodes.py](src/structjit/nodes.py) | 不可变节点、约束和运算符 |
 | [ir.py](src/structjit/ir.py) | 定义搜索图、基础格式和结果表 |
 | [lower.py](src/structjit/lower.py) | 把声明转换为搜索图，绑定表达式和进程内引用 |
+| [dependencies.py](src/structjit/dependencies.py) | 从绑定表达式提取字段属性依赖 |
+| [assignment.py](src/structjit/assignment.py) | 按依赖就绪顺序安排赋值、回填和校验 |
 | [expr.py](src/structjit/expr.py) | 表达式构造和求值 |
+| [inference.py](src/structjit/inference.py) | 按 Struct 和候选作用域推导表达式类型，检查整数使用位置 |
 | [tree.py](src/structjit/tree.py) | 语法树打印 |
 | [python/](src/structjit/python/) | 搜索循环、共享回溯栈和位流读写 |
+| [optimizer/](src/structjit/optimizer/) | 构图后的[双向约束传播与优化](docs/search-ir.md#构图后的约束优化) |
 | [llvm/](src/structjit/llvm/) | LLVM 代码生成、对象构造和机器码缓存 |
 
 [字段文法](docs/fields.md) 说明各个运算符的用法。[搜索过程](docs/implementation.md) 说明候选顺序、回溯与长度约束。

@@ -127,9 +127,20 @@ class _NodeMeta(type):
             for key in tuple(kwargs)
             if key in _COMPARISONS or key in ('when', 'match', 'min_len', 'max_len')
         }
-        if constraints and 'default' in kwargs:
-            constraints['default'] = kwargs.pop('default')
         node = super().__call__(*args, **kwargs)
+        if node.default_factory is not MISSING:
+            if not callable(node.default_factory):
+                raise TypeError('default_factory must be callable')
+            if node.default is not MISSING:
+                raise ValueError('default and default_factory are mutually exclusive')
+        if node.assign is not MISSING:
+            if node.has_default:
+                raise ValueError('default, default_factory and assign are mutually exclusive')
+            if isinstance(node, IntegerNode):
+                if not isinstance(node.assign, (int, Expr)):
+                    raise TypeError('integer assignment requires an integer or Expr')
+            elif not (isinstance(node, BytesNode) and isinstance(node.assign, bytes)):
+                raise TypeError('assignment requires an integer field or a bytes constant')
         return node(**constraints) if constraints else node
 
 
@@ -139,6 +150,15 @@ class Node:
     __slots__ = ()
     assertions = ()
     default = MISSING
+    default_factory = MISSING
+    assign = MISSING
+
+    @property
+    def has_default(self):
+        return self.default is not MISSING or self.default_factory is not MISSING
+
+    def __lshift__(self, expression):
+        return self.constrain(assign=expression)
 
     def constrain(self, **options):
         return self(**options)
@@ -194,6 +214,8 @@ class Node:
 class _ValueNode(Node, ComparisonMixin, metaclass=_NodeMeta):
     assertions: tuple[Assert, ...] = ()
     default: object = MISSING
+    default_factory: object = MISSING
+    assign: object = MISSING
 
     def __call__(
         self,
@@ -203,6 +225,8 @@ class _ValueNode(Node, ComparisonMixin, metaclass=_NodeMeta):
         min_len=None,
         max_len=None,
         default=MISSING,
+        default_factory=MISSING,
+        assign=MISSING,
         **options,
     ):
         changes = {}
@@ -213,10 +237,14 @@ class _ValueNode(Node, ComparisonMixin, metaclass=_NodeMeta):
             if key not in _COMPARISONS:
                 raise TypeError(f'unknown field option {key!r}')
             checks.append(Assert(Expr(_COMPARISONS[key], (value, operand))))
-            if key == 'eq' and not isinstance(operand, Expr) and default is MISSING:
-                default = operand
+        if assign is not MISSING:
+            if self.assign is not MISSING:
+                raise ValueError('duplicate assignment')
+            changes['assign'] = assign
         if default is not MISSING:
             changes['default'] = default
+        if default_factory is not MISSING:
+            changes['default_factory'] = default_factory
         checks.extend(bounds(min_len, max_len))
         node = replace(self, assertions=tuple(checks), **changes)
         return node if when is None else node @ when
@@ -295,7 +323,7 @@ class ChoiceNode(_ValueNode):
         return cls(branches)
 
     def _branches(self):
-        if self.optional or self.assertions or self.default is not MISSING:
+        if self.optional or self.assertions or self.has_default:
             return super(ChoiceNode, self)._branches()
         # Adding another alternative replaces the implicit else.
         if isinstance(self.branches[-1][1], EmptyNode):
@@ -350,6 +378,6 @@ class InlineNode(_ValueNode):
     fields: tuple[Node | Field | Assert, ...]
 
     def _members(self):
-        if not self.assertions and self.default is MISSING:
+        if not self.assertions and not self.has_default:
             return self.fields
         return super(InlineNode, self)._members()

@@ -30,7 +30,7 @@ class Child(Struct):
 
 
 class Pair(Struct):
-    fields = ['items' / (Child * 2)[3], 'end' / UInt8 == 255]
+    fields = ['items' / (Child * 2)[3], 'end' / UInt8 << 255]
 
 
 class EncoderTests(TestCase):
@@ -108,9 +108,9 @@ class EncoderTests(TestCase):
     def test_conditional_default_and_effective_value(self):
         class Data(Struct):
             fields = [
-                'kind' / (UInt8 == 1) | (UInt8 == 2),
+                'kind' / (UInt8 << 1) | (UInt8 << 2),
                 Assert(this.kind == 2),
-                'x' / (UInt8 == 42) @ (this.kind & 2),
+                'x' / (UInt8 << 42) @ (this.kind & 2),
             ]
 
         obj = Data()

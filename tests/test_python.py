@@ -28,7 +28,7 @@ class PythonTests(TestCase):
             fields = [
                 'minimum' / UInt8,
                 'values' / (UInt8(match=value > this.minimum) * MANY) & (value != [11]),
-                'end' / UInt8 == 0,
+                'end' / UInt8 << 0,
             ]
 
         self.assertEqual('values' / (UInt8 > 10) * MANY, 'values' / UInt8(match=value > 10) * MANY)

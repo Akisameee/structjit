@@ -26,7 +26,7 @@ class SearchIRTests(TestCase):
         kinds = [op.type for op in ops]
         self.assertEqual(kinds.count(OpType.CALL), 1)
         self.assertEqual(kinds.count(OpType.RESUME), 1)
-        self.assertEqual(kinds.count(OpType.READ), 1)
+        self.assertEqual(kinds.count(OpType.SET), 1)
         self.assertEqual(plan.children, ('Child',))
         head = next(
             block
@@ -99,7 +99,7 @@ class SearchIRTests(TestCase):
         self.assertIn('commit', text)
         self.assertIn('CALL Child', text)
         self.assertIn('RESUME Child', text)
-        self.assertEqual(text.count('WRITE UInt8'), 1)
+        self.assertEqual(text.count('SET buffer(pos, 8)'), 1)
 
     def test_graph_cache_tracks_layout_and_subclasses(self):
         from structjit.ir import graph

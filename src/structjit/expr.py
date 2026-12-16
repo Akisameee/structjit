@@ -4,6 +4,7 @@ import operator
 from dataclasses import dataclass
 
 MISSING = object()
+FIELD_REFS = ('branchof', 'countof', 'sizeof', 'bitsizeof')
 _BINARY = {
     '+': operator.add, '-': operator.sub, '*': operator.mul,
     '/': operator.truediv, '//': operator.floordiv, '%': operator.mod,
@@ -26,6 +27,8 @@ class Expr:
     _args: tuple = ()
 
     def __getattr__(self, name):
+        if self._op == 'pos' and name == 'bits':
+            return self
         if name.startswith('_'):
             raise AttributeError(name)
         return Expr('.', (self, name))
@@ -63,8 +66,14 @@ class Expr:
         a = self._args[0]
         if self._op == 'literal':
             return repr(a)
-        if self._op in ('min_len', 'max_len'):
+        if self._op in ('min_len', 'max_len', 'buffer'):
             return f'{self._op}({a!r}, {self._args[1]!r})'
+        if self._op in ('offset', 'assigned', 'align_bits', 'byte_bits'):
+            return f'{self._op}({a!r})'
+        if self._op in FIELD_REFS:
+            return f'{self._op}({a!r})'
+        if self._op in ('input_size', 'input_count', 'input_hint'):
+            return f'{self._op}(this.{self._args[1]})'
         if self._op == 'field':
             return f'this.{self._args[1]}'
         if self._op == '.':
@@ -82,6 +91,49 @@ pos = Expr('pos')
 i = Expr('i')
 
 
+def _field_ref(kind, field):
+    if (
+        not isinstance(field, Expr)
+        or field._op != '.'
+        or field._args[0]._op != 'this'
+    ):
+        raise TypeError(f'{kind} expects this.field')
+    return Expr(kind, (field,))
+
+
+def branchof(field):
+    """Zero-based index of the selected direct choice branch, including Empty."""
+    return _field_ref('branchof', field)
+
+
+def bitsizeof(field):
+    """Bit width of a fixed declaration or the selected field on this path."""
+    if isinstance(field, Expr):
+        return _field_ref('bitsizeof', field)
+    from .nodes import BytesNode, IntegerNode, PaddingNode
+
+    if isinstance(field, IntegerNode | PaddingNode) and type(field.bits) is int:
+        return field.bits
+    if isinstance(field, BytesNode) and type(field.length) is int:
+        return 8 * field.length
+    raise TypeError('expected a fixed integer, Bytes, Padding or this.field')
+
+
+def sizeof(field):
+    """Whole bytes occupied by a fixed declaration or a field on the selected path."""
+    if isinstance(field, Expr):
+        return _field_ref('sizeof', field)
+    length, tail = divmod(bitsizeof(field), 8)
+    if tail:
+        raise ValueError('sizeof requires whole bytes, use bitsizeof for bit fields')
+    return length
+
+
+def countof(field):
+    """Number of elements of a repeated field."""
+    return _field_ref('countof', field)
+
+
 def conjunction(old, new):
     if old is None:
         return new
@@ -95,6 +147,12 @@ def evaluate(expr, context):
     op, args = expr._op, expr._args
     if op == 'literal':
         return args[0]
+    if op in FIELD_REFS:
+        index = args[0]._args[0]
+        if op in ('sizeof', 'bitsizeof'):
+            return context.field_size(index, args[1], bits=op == 'bitsizeof')
+        record = context.base.records[index]
+        return record.branch if op == 'branchof' else len(record.value)
     if op == 'field':
         return context.fields[args[1]]
     if op == 'this':
@@ -110,7 +168,9 @@ def evaluate(expr, context):
             raise NameError('i is only available inside a Repeat item')
         return context.index(args[0])
     if op == 'pos':
-        return {'bits': context.bits}
+        return context.bits
+    if op == 'offset':
+        return context.base.records[args[0]._args[0]].start - context.base.start
 
     left = evaluate(args[0], context)
     if op == '.':

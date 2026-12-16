@@ -20,7 +20,7 @@ from structjit import (
 class Samples(Struct):
     fields = [
         'values' / (UInt8 > 10) * MANY,
-        'end' / UInt8 == 0,
+        'end' / UInt8 << 0,
     ]
 
 
@@ -28,7 +28,7 @@ class Filtered(Struct):
     fields = [
         'minimum' / UInt8,
         'values' / (UInt8(match=value > this.minimum) * MANY) & (value != []),
-        'end' / UInt8 == 0,
+        'end' / UInt8 << 0,
     ]
 
 
@@ -37,7 +37,7 @@ class Child(Struct):
 
 
 class Parent(Struct):
-    fields = ['child' / Child, 'end' / UInt8 == 255]
+    fields = ['child' / Child, 'end' / UInt8 << 255]
 
 
 class Pair(Struct):
@@ -82,7 +82,7 @@ class Message(Struct):
         'size' / UInt16,
         'originator' / Bytes(this.address_length + 1) @ (this.flags & 8),
         'block' / Block,
-        'end' / UInt8 == 255,
+        'end' / UInt8 << 255,
     ]
 
 
@@ -102,7 +102,7 @@ class Matrix(Struct):
         'count' / UInt(4),
         'length' / UInt8,
         'rows' / (Row * this.count)[this.length],
-        'end' / UInt8 == 255,
+        'end' / UInt8 << 255,
     ]
 
 

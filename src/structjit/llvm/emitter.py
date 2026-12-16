@@ -26,6 +26,9 @@ API = {
 }
 
 ENCODE_API = {
+    'PyObject_Type': (PTR, PTR),
+    'PyLong_AsUnsignedLongLongMask': (I64, PTR),
+    'PyObject_CallNoArgs': (PTR, PTR),
     'PyObject_IsInstance': (I32, PTR, PTR),
     'PyDict_New': (PTR,),
     'PyDict_GetItemWithError': (PTR, PTR, PTR),
@@ -54,6 +57,8 @@ BUFFER, USED, CAPACITY = range(3)
 PARENT, START, END, VALUE, TAG = range(5)
 # An encoder never builds a result tree. Reuse the subtree end slot for input.
 INPUT = END
+# A Struct record never holds a Choice tag. Keep its per-call factory memo here.
+FACTORIES = TAG
 HEADER = 5
 # Bounds are captured once on entry. Every item follows its own prefix count.
 LOW, HIGH, COUNT = range(HEADER, HEADER + 3)

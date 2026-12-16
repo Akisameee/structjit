@@ -9,7 +9,7 @@ class Child(Struct):
 
 
 class Pair(Struct):
-    fields = ['items' / Child * 2, 'end' / UInt8 == 255]
+    fields = ['items' / Child * 2, 'end' / UInt8 << 255]
 
 
 class Trace(Search):

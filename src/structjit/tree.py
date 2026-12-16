@@ -61,8 +61,13 @@ def _node(node, name=None, guard=None):
     if guard is not None:
         label += f' when={guard!r}'
     label += _checks(original.assertions)
+    if original.assign is not MISSING:
+        label += f' << {original.assign!r}'
     if original.default is not MISSING:
         label += f' default={original.default!r}'
+    if original.default_factory is not MISSING:
+        factory = original.default_factory
+        label += f' default_factory={getattr(factory, "__qualname__", type(factory).__name__)}'
     if name is not None:
         label = f'{name}: {label}'
     return label, children

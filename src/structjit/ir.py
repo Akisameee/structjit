@@ -9,8 +9,8 @@ from .expr import Expr
 class OpType(Enum):
     ENTER = auto()
     LEAVE = auto()
-    READ = auto()
-    WRITE = auto()
+    ADVANCE = auto()
+    SET = auto()
     INIT = auto()
     FINISH = auto()
     CALL = auto()
@@ -22,6 +22,12 @@ class Role(Enum):
     FIELD = auto()
     BRANCH = auto()
     ITEM = auto()
+
+
+class DefaultType(Enum):
+    NONE = auto()
+    VALUE = auto()
+    FACTORY = auto()
 
 
 class WireType(Enum):
@@ -51,13 +57,23 @@ class Wire:
     endian: str = 'big'
     checked: bool = False
 
+    def width(self, inputs):
+        if self.type is WireType.INTEGER:
+            return self.bits
+        if self.type is WireType.BYTES:
+            return Expr('byte_bits', inputs)
+        if self.type is WireType.ALIGN:
+            return Expr('align_bits', inputs)
+        return inputs[0]
+
     def describe(self, inputs):
         if self.type is WireType.INTEGER:
             label = 'Int' if self.signed else 'UInt'
             return f'{label}{self.bits}' + (' little' if self.endian == 'little' else '')
         if self.type is WireType.EMPTY:
             return 'Empty'
-        return f'{self.type.name.title()}({inputs[0]!r})'
+        label = self.type.name.title()
+        return f'{label}({inputs[0]!r})' if inputs else label
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +92,7 @@ class Site:
     role: Role
     index: int
     name: str | None = None
-    has_default: bool = False
+    default_type: DefaultType = DefaultType.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +101,14 @@ class Op:
     site: Site | None = None
     inputs: tuple = ()
     wire: Wire | None = None
+
+    def __post_init__(self):
+        if self.type is OpType.SET:
+            target, source = self.inputs
+            if not isinstance(target, Expr) or target._op not in ('value', 'buffer'):
+                raise TypeError('SET requires a writable value or buffer')
+            if not isinstance(source, Expr):
+                raise TypeError('SET source must be an expression')
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +144,13 @@ class Graph:
                 site = op.site
                 if op.type in (OpType.CALL, OpType.RESUME):
                     label += ' ' + self.children[self.results[site.id].target]
+                elif op.type is OpType.SET:
+                    target, source = op.inputs
+                    label += f' {target!r} ← {source!r}'
+                    if op.wire.signed or op.wire.endian != 'big':
+                        label += f' [{op.wire.describe(())}]'
+                elif op.type is OpType.ADVANCE and op.wire.type is WireType.INTEGER:
+                    label += f' {op.wire.bits}'
                 elif op.wire is not None:
                     label += ' ' + op.wire.describe(op.inputs)
                 elif op.type is OpType.INIT:

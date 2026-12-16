@@ -9,6 +9,7 @@ from llvmlite import ir
 
 from ..errors import DecodeError, EncodeError
 from ..fields import Struct
+from ..ir import DefaultType, OpType
 from .build import BuildEmitter
 from .cache import Layout
 from .emitter import (
@@ -138,6 +139,17 @@ class Compiler:
         self.references = {}
         self.module = ir.Module(name='StructEncode' if encoding else 'StructSearch')
         self.plans = layout.plans
+        self.factories = {
+            shape
+            for shape, plan in self.plans.items()
+            if encoding and any(
+                op.type is OpType.ENTER and op.site.default_type is DefaultType.FACTORY
+                for block in plan.blocks
+                for op in block.ops
+            )
+        }
+        if encoding and not self.factories:
+            del self.api['PyObject_CallNoArgs']
         self.scans = {}
         self.builders = {}
         for symbol, signature in self.api.items():

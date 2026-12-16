@@ -19,7 +19,7 @@ class LoweringTests(TestCase):
             self.assertEqual(len(plan.fields), 1)
             self.assertEqual(len(plan.results), 1)
             self.assertEqual(sum(len(b.edges) for b in plan.blocks), 3)
-            self.assertEqual(sum(len(b.ops) for b in plan.blocks), 4)
+            self.assertEqual(sum(len(b.ops) for b in plan.blocks), 6 if encoding else 5)
 
     def test_assert_does_not_displace_the_next_field_or_child_default(self):
         class Frame(Struct):
@@ -91,7 +91,7 @@ class LoweringTests(TestCase):
             fields = ['kind' / UInt8(default=7), 'n' / UInt8 | UInt16]
 
         class Frame(Struct):
-            fields = ['children' / Child * 2, 'end' / UInt8 == 255]
+            fields = ['children' / Child * 2, 'end' / UInt8 << 255]
 
         encoder, decoder = Layout(Frame, True), Layout(Frame, False)
         Frame.fields = Child.fields = None

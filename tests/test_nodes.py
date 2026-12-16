@@ -103,8 +103,12 @@ class NodeTests(TestCase):
 
         class Probe(Search):
             def execute(self, op, cell, base, plan):
-                if op.type in (OpType.READ, OpType.WRITE) and op.wire.bits == 8:
-                    calls.append((self.encoding, self.at))
+                if (
+                    op.type is OpType.SET
+                    and op.inputs[0]._op == 'value'
+                    and op.wire.bits == 8
+                ):
+                    calls.append((self.encoding, cell.start, self.at))
                 return super().execute(op, cell, base, plan)
 
         shared = UInt8 | UInt16
@@ -116,7 +120,7 @@ class NodeTests(TestCase):
             op.site.id
             for block in graph(Pair).blocks
             for op in block.ops
-            if op.type is OpType.READ and op.wire.bits == 8
+            if op.type is OpType.SET and op.wire.bits == 8
         ]
         self.assertEqual(len(set(sites)), 2)
         raw = bytes.fromhex('01 0203')
@@ -125,7 +129,9 @@ class NodeTests(TestCase):
         encoder = Probe()
         next(encoder.struct(Pair, 0, obj, complete=True))
         self.assertEqual(encoder.data, raw)
-        self.assertEqual(calls, [(False, 0), (False, 8), (True, 0), (True, 8)])
+        self.assertEqual(
+            calls, [(False, 0, 0), (False, 8, 8), (True, 0, 0), (True, 8, 8)],
+        )
 
     def test_unnamed_node_can_precede_a_struct_branch(self):
         class Child(Struct):
@@ -178,7 +184,7 @@ class NodeTests(TestCase):
                 return super().open_struct(plan, base)
 
         class Container(Struct):
-            fields = ['a' / Child, 'b' / Child[2], 'end' / UInt8 == 255]
+            fields = ['a' / Child, 'b' / Child[2], 'end' / UInt8 << 255]
 
         self.assertIs(Container.fields[0].node, Child)
         self.assertIsInstance(Child, Node)
@@ -236,7 +242,7 @@ class NodeTests(TestCase):
         class Record(Struct):
             fields = [
                 'flags' / UInt8,
-                'kind' / (UInt8 == 7) @ this.flags | (UInt8 == 8),
+                'kind' / (UInt8 << 7) @ this.flags | (UInt8 << 8),
             ]
 
         self.assertEqual(bytes(Record(flags=0)), b'\0\x08')
@@ -246,7 +252,7 @@ class NodeTests(TestCase):
 class StackTests(TestCase):
     def test_one_repeat_buffer_across_failed_suffixes(self):
         class Block(Struct):
-            fields = ['items' / UInt8 * MANY, 'end' / UInt8 == 255]
+            fields = ['items' / UInt8 * MANY, 'end' / UInt8 << 255]
 
         class Probe(Search):
             buffers = []
@@ -268,7 +274,7 @@ class StackTests(TestCase):
             fields = ['n' / UInt8 | UInt16]
 
         class Block(Struct):
-            fields = ['items' / Child * 2, 'end' / UInt8 == 255]
+            fields = ['items' / Child * 2, 'end' / UInt8 << 255]
 
         class Observed(Search):
             reads = []

@@ -28,7 +28,7 @@ class BoundaryTests(TestCase):
         class Options(Struct):
             fields = [
                 'flags' / UInt8,
-                ('marker' / UInt8 == 7) @ this.flags,
+                ('marker' / UInt8 << 7) @ this.flags,
             ]
 
         self.assertEqual(bytes(Options(flags=0)), b'\0')
@@ -90,7 +90,7 @@ class BoundaryTests(TestCase):
         class Item(Struct):
             fields = [
                 'numbers' / (UInt(4) * MANY)[1:2][1:],
-                'end' / UInt8 == 0,
+                'end' / UInt8 << 0,
             ]
 
         self.assertEqual(Item.decode(b'\x12\0').numbers, [1, 2])
@@ -137,7 +137,7 @@ class BoundaryTests(TestCase):
             ]
 
         class Parent(Struct):
-            fields = ['items' / Child * MANY, 'end' / UInt8 == 255]
+            fields = ['items' / Child * MANY, 'end' / UInt8 << 255]
 
         def reference(data, i=0):
             for width in (1, 2):
