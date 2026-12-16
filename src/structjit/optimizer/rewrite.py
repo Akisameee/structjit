@@ -1,13 +1,13 @@
 """Rewrite existing search instructions without changing ordered dispatch or commit."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 from math import gcd, inf
 
 from ..dependencies import Attr, Ref, reference
 from ..expr import Expr
-from ..ir import Block, DefaultType, Edge, Graph, ResultType, Role, WireType
+from ..ir import Block, Edge, Graph, ResultType, Role, WireType
 from .analysis import Index, Relations, unsigned_range
 from .domain import Interval
 
@@ -97,48 +97,6 @@ def _bound(expr, domains):
     if op in ('//', '%') and type(args[1]) is int and b > 0:
         return a // b if op == '//' else b - 1
     return None
-
-
-@dataclass(frozen=True, slots=True)
-class Summary:
-    size: Interval
-    safe: bool
-
-
-def _safe(index, domains, children, root):
-    # An early mismatch must never hide an exception on the original path.
-    # In particular, consuming an encoding iterable can run arbitrary Python.
-    if index.plan.encoding:
-        return False
-    aligned = root
-    has_bytes = False
-    for result in index.plan.results:
-        if result.type is ResultType.STRUCT:
-            child = children.get(result.target)
-            if child is None or not child.safe:
-                return False
-            if child.size.exact is None or child.size.exact % 8:
-                aligned = False
-    for op in index.ops.values():
-        if any(_bound(arg, domains) is None for arg in op.inputs if arg is not None):
-            return False
-        wire = op.wire
-        if wire is None:
-            continue
-        if wire.type is WireType.BYTES:
-            has_bytes = True
-        elif wire.type is WireType.PADDING:
-            if type(op.inputs[0]) is not int or op.inputs[0] % 8:
-                aligned = False
-        elif wire.type is WireType.INTEGER and wire.bits % 8:
-            aligned = False
-    if has_bytes and not aligned:
-        return False
-    return all(
-        edge.guard is None or _bound(edge.guard, domains) is not None
-        for block in index.plan.blocks
-        for edge in block.edges
-    )
 
 
 def _conjoin(a, b):
@@ -245,8 +203,8 @@ def _suffix(width, limits, bounds, domains, *, encoding=False):
     return check
 
 
-def _local_suffix(index, site, width, limits, domains):
-    """Only skip a pure integer loop up to its own mandatory size checks."""
+def _encode_suffix(index, site, width, limits, domains):
+    """Prune integer alternatives using the snapshot count and a stable length."""
     plan = index.plan
     loop = index.ops[site]
     if loop.site.role is not Role.FIELD or width.exact is not None or width.hi == inf:
@@ -257,14 +215,6 @@ def _local_suffix(index, site, width, limits, domains):
     parts = plan.results[item].parts or (item,)
     if not all(unsigned_range(index.ops.get(part)) is not None for part in parts):
         return None
-    for part in {site, item, *parts}:
-        if part != site and (
-            part in index.assignments or index.entries[part].default_type is not DefaultType.NONE
-        ):
-            return None
-        if any(_bound(test, domains) is None for test in index.conditions.get(part, ())):
-            return None
-
     hint = None
     patches = index.assignments.get(site, ())
     if patches:
@@ -296,16 +246,13 @@ def _local_suffix(index, site, width, limits, domains):
                 and length._args[0] < loop.site.index
             )
         ]
-    suffix = _suffix(width, limits, loop.inputs, domains, encoding=plan.encoding)
-    if suffix is not None and plan.encoding:
-        if hint is not None:
-            suffix = Expr('or', (hint >= _LIMIT // 16, suffix))
-        # Query this lazily, only when we would actually skip input conversion.
-        suffix = Expr('or', (suffix, _CTX.opaque_items))
+    suffix = _suffix(width, limits, loop.inputs, domains, encoding=True)
+    if suffix is not None and hint is not None:
+        suffix = Expr('or', (hint >= _LIMIT // 16, suffix))
     return suffix
 
 
-def _repetitions(index, widths, facts, domains, inputs, guards, heads, *, safe):
+def _repetitions(index, widths, facts, domains, inputs, guards, heads):
     lengths = defaultdict(dict)
     for site, guard in index.guards:
         if site not in index.inits:
@@ -341,8 +288,8 @@ def _repetitions(index, widths, facts, domains, inputs, guards, heads, *, safe):
         limits = tuple(lengths[site].values())
         item = index.plan.results[site].parts[0]
         width = widths[item]
-        if not safe:
-            suffix = _local_suffix(index, site, width, limits, domains)
+        if index.plan.encoding:
+            suffix = _encode_suffix(index, site, width, limits, domains)
             if suffix is not None:
                 guards[index.leaves[item]] = suffix
             continue
@@ -359,9 +306,9 @@ def _repetitions(index, widths, facts, domains, inputs, guards, heads, *, safe):
             guards[index.leaves[item]] = suffix
 
 
-def transform(plan, children, *, root):
+def transform(plan, children):
     index = Index(plan)
-    widths = index.widths({i: child.size for i, child in children.items()})
+    widths = index.widths(children)
     relations = Relations(index, widths)
     facts = relations.solve()
     domains = {}
@@ -380,8 +327,6 @@ def transform(plan, children, *, root):
             domains[Ref(site.index, Attr.BRANCH)] = len(result.parts) - 1
         if ('value', site.id) in domains:
             domains[Ref(site.index, Attr.VALUE)] = domains['value', site.id]
-    safe = _safe(index, domains, children, root)
-    summary = Summary(facts.size, safe)
     known = _constants(index)
     inputs = {}
     guards = {}
@@ -394,7 +339,7 @@ def transform(plan, children, *, root):
                     if any(a is not b for a, b in zip(args, op.inputs, strict=True)):
                         inputs[number, offset] = args
 
-    if safe and facts.feasible:
+    if not plan.encoding and facts.feasible:
         for site, field in zip(plan.fields, facts.fields, strict=True):
             if field.value is None or site.index in known:
                 continue
@@ -409,19 +354,19 @@ def transform(plan, children, *, root):
                 guards[index.leaves[site.id]] = test
 
     if facts.feasible:
-        _repetitions(index, widths, facts, domains, inputs, guards, heads, safe=safe)
+        _repetitions(index, widths, facts, domains, inputs, guards, heads)
     if inputs or guards:
         plan = _apply(plan, inputs, guards, heads)
-    return plan, summary
+    return plan, facts.size
 
 
 def optimize(plan: Graph) -> Graph:
     """Optimize a standalone graph. Unresolved calls are conservatively opaque."""
-    return transform(plan, {}, root=True)[0]
+    return transform(plan, {})[0]
 
 
-def optimize_plans(plans, bindings, root):
-    """Summarize callees first. Recursive or unresolved calls stay conservative."""
+def optimize_plans(plans, bindings, root=None):
+    """Summarize callees first. The optional root is kept for existing callers."""
     summaries = {}
     optimized = {}
     dependencies = {cls: binding.children for cls, binding in bindings.items()}
@@ -434,5 +379,5 @@ def optimize_plans(plans, bindings, root):
             i: summaries[target]
             for i, target in enumerate(bindings[cls].children)
         }
-        optimized[cls], summaries[cls] = transform(plans[cls], children, root=cls is root)
+        optimized[cls], summaries[cls] = transform(plans[cls], children)
     return {cls: optimized[cls] for cls in plans}

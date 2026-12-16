@@ -22,7 +22,6 @@ from .emitter import (
     REFS,
     SEQUENCES,
     STACK,
-    TAG,
     USED,
     VALUE,
 )
@@ -193,16 +192,7 @@ class EncodeEmitter(ScanEmitter):
         self.require(self.b.icmp_unsigned('>=', length, low))
         self.require(self.b.icmp_unsigned('<=', length, high))
         self.set_input(cell, items)
-        # A Repeat has no Choice tag. Memoize whether any element can run
-        # Python during integer conversion, including on a later retry.
-        self.write(cell, TAG, I64(0))
         return length
-
-    def exact_int(self, obj):
-        kind = self.checked(self.call('PyObject_Type', obj))
-        exact = self.b.icmp_unsigned('==', kind, self.ref(int))
-        self.call('Py_DecRef', kind)
-        return exact
 
     def expr(self, expr, missing='error'):
         if not isinstance(expr, Expr) or expr._op != 'input_hint':
@@ -210,7 +200,9 @@ class EncodeEmitter(ScanEmitter):
         b = self.b
         cell = self.read(self.base, HEADER + expr._args[0])
         source = self.get_input(cell)
-        exact = self.exact_int(source)
+        kind = self.checked(self.call('PyObject_Type', source))
+        exact = b.icmp_unsigned('==', kind, self.ref(int))
+        self.call('Py_DecRef', kind)
         before = b.block
         with b.if_then(exact):
             # Outside uint64 the original assignment always rejects the input.
@@ -221,37 +213,6 @@ class EncodeEmitter(ScanEmitter):
         result.add_incoming(I64(-1), before)
         result.add_incoming(number, converted)
         return result
-
-    def context(self, name):
-        if name != 'opaque_items':
-            return super().context(name)
-        b = self.b
-        cell = self.get(CUR)
-        with b.if_then(b.icmp_unsigned('==', self.read(cell, TAG), I64(0))):
-            items = self.get_input(cell)
-            count = self.call('PyTuple_Size', items)
-            self.write(cell, TAG, I64(1))
-            start = b.block
-            loop, check, opaque, done = (
-                self.block(label)
-                for label in ('inspect', 'check_type', 'opaque', 'inspected')
-            )
-            b.branch(loop)
-            b.position_at_end(loop)
-            i = b.phi(I64)
-            i.add_incoming(I64(0), start)
-            b.cbranch(b.icmp_unsigned('<', i, count), check, done)
-            b.position_at_end(check)
-            item = self.checked(self.call('PyTuple_GetItem', items, i))
-            exact = self.exact_int(item)
-            i.add_incoming(b.add(i, I64(1)), b.block)
-            b.cbranch(exact, loop, opaque)
-            b.position_at_end(opaque)
-            self.write(cell, TAG, I64(2))
-            b.branch(done)
-            b.position_at_end(done)
-        opaque = b.icmp_unsigned('==', self.read(cell, TAG), I64(2))
-        return b.zext(opaque, I64)
 
     def ensure_span(self, pos, width, wire):
         """Grow the output before writing. Capacity survives a retry."""

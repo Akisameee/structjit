@@ -50,7 +50,9 @@ class CacheTests(TestCase):
     def test_hit_skips_compiler_and_rebinds_in_another_process(self):
         script = """
 import sys
-from structjit import DecodeError, Struct, UInt8, UInt16, countof, sizeof, sjit, this
+from structjit import (
+    DecodeError, EncodeError, Struct, UInt8, UInt16, countof, sizeof, sjit, this, value,
+)
 from structjit.llvm import compiler
 from llvmlite import binding as llvm
 
@@ -94,16 +96,32 @@ class Measured(Struct):
         'a' / UInt8 << (this.b + 1),
         'b' / UInt8 << (this.c + 1),
         'c' / UInt8,
+        'k' / UInt8 << sizeof(this.last),
+        'mark' / UInt8(match=value == this.last),
+        'last' / UInt8,
     ]
 
 for codec in (Frame._encoder, Frame._decoder, Measured._encoder, Measured._decoder):
     assert codec.native.hit == warm
     assert 'switch i64' in codec.native.ir
     print(codec.native.path.name)
-record = Measured(n=6, items=[1, 2, 3], c=7)
-wire = bytes([6, 0, 1, 0, 2, 0, 3, 9, 8, 7])
+record = Measured(n=6, items=[1, 2, 3], c=7, k=1, mark=5, last=5)
+wire = bytes([6, 0, 1, 0, 2, 0, 3, 9, 8, 7, 1, 5, 5])
 assert bytes(record) == wire and Measured.decode(wire).a == 9
-assert bytes(Measured(items=[1, 2, 3], c=7)) == bytes([3, 1, 2, 3, 9, 8, 7])
+assert bytes(Measured(items=[1, 2, 3], c=7, mark=5, last=5)) == bytes([3, 1, 2, 3, 9, 8, 7, 1, 5, 5])
+record.k = 2
+try:
+    bytes(record)
+except EncodeError:
+    pass
+else:
+    raise AssertionError('conflicting header was accepted')
+try:
+    Measured.decode(wire[:-1] + bytes([4]))
+except DecodeError:
+    pass
+else:
+    raise AssertionError('forward match was skipped')
 raw = bytes([1, 5, 7, 8 if warm else 7, 44 if warm else 33, 1, 2, 255])
 assert bytes(Frame(items=[{'n': 258}])) == raw
 obj = Frame.decode(raw)

@@ -80,7 +80,8 @@ uv run --locked python -X dev -m unittest discover -s tests -v
 | [nodes.py](src/structjit/nodes.py) | 不可变节点、约束和运算符 |
 | [ir.py](src/structjit/ir.py) | 定义搜索图、基础格式和结果表 |
 | [lower.py](src/structjit/lower.py) | 把声明转换为搜索图，绑定表达式和进程内引用 |
-| [dependencies.py](src/structjit/dependencies.py) | 从绑定表达式提取字段属性依赖 |
+| [dependencies.py](src/structjit/dependencies.py) | 从声明或已绑定的表达式提取字段属性依赖 |
+| [static.py](src/structjit/static.py) | 在构图前推导位宽、次数和可提前求值的赋值表达式 |
 | [assignment.py](src/structjit/assignment.py) | 按依赖就绪顺序安排赋值、回填和校验 |
 | [expr.py](src/structjit/expr.py) | 表达式构造和求值 |
 | [inference.py](src/structjit/inference.py) | 按 Struct 和候选作用域推导表达式类型，检查整数使用位置 |

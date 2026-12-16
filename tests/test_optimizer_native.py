@@ -89,7 +89,7 @@ class NativeOptimizerTests(TestCase):
             ),
         )
 
-    def test_early_rejection_preserves_exceptions(self):
+    def test_early_rejection_skips_only_unreachable_errors(self):
         class Checked(Struct):
             fields = [
                 'n' / UInt8,
@@ -107,9 +107,19 @@ class NativeOptimizerTests(TestCase):
         class Misaligned(Struct):
             fields = ['n' / UInt(4), 'tail' / Bytes(1), Assert(this.n == 0)]
 
-        self.compare(Checked, [b'\x02', b'\x02\x01'])
-        self.compare(Overflow, [b'\x02', b'\x04'])
-        self.compare(Misaligned, [b'\x11\x00'])
+        for cls, invalid, error in [
+            (Checked, b'\x02', IndexError),
+            (Overflow, b'\x02', OverflowError),
+            (Misaligned, b'\x11\x00', NotImplementedError),
+        ]:
+            with self.assertRaises(error):
+                self.native(cls, False).function('decode')(invalid)
+            with self.assertRaises(DecodeError):
+                self.native(cls, True).function('decode')(invalid)
+        with self.assertRaises(IndexError):
+            self.native(Checked, True).function('decode')(b'\x01')
+        with self.assertRaises(NotImplementedError):
+            self.native(Misaligned, True).function('decode')(b'\x01\x00')
 
     def test_encoder_preserves_iterator_errors_and_defaults(self):
         class Packet(Struct):
@@ -155,7 +165,7 @@ class NativeOptimizerTests(TestCase):
                     for encode in encoders:
                         self.assertEqual(encode(Packet(xs=iter(xs), **kwargs)), expected)
 
-    def test_pruning_cannot_skip_python_hooks(self):
+    def test_suffix_pruning_does_not_inspect_unreachable_items(self):
         class Packet(Struct):
             fields = [
                 'n' / UInt8 << sizeof(this.xs),
@@ -173,8 +183,10 @@ class NativeOptimizerTests(TestCase):
 
         for flag in (False, True):
             encode = self.native(Packet, flag, True).function('encode')
-            with self.assertRaisesRegex(RuntimeError, 'checked type'):
+            with self.assertRaises(EncodeError if flag else RuntimeError):
                 encode(Packet(n=10, xs=[1, Trap()]))
+            with self.assertRaisesRegex(RuntimeError, 'checked type'):
+                encode(Packet(n=2, xs=[1, Trap()]))
             with self.assertRaisesRegex(RuntimeError, 'checked type'):
                 encode(Packet(n=Trap(), xs=[1, 2]))
             with self.assertRaisesRegex(RuntimeError, 'iterator failed'):

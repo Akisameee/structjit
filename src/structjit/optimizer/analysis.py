@@ -36,7 +36,6 @@ class Index:
             for child in result.parts:
                 parents[child] = parent
         self.guards = []
-        self.conditions = {}
         self.assignments = {}
         self.entries = {}
         self.leaves = {}
@@ -61,8 +60,6 @@ class Index:
                 elif op.type is OpType.SET and op.inputs[1]._op == 'assigned':
                     self.assignments.setdefault(active, []).append(op)
             for edge in block.edges:
-                if edge.guard is not None:
-                    self.conditions.setdefault(active, []).append(edge.guard)
                 if len(block.edges) == 1 and edge.guard is not None:
                     self.guards.append((active, edge.guard))
                 if edge.target not in incoming:
@@ -173,6 +170,8 @@ class Relations:
         if not isinstance(expr, Expr):
             return None
         op, args = expr._op, expr._args
+        if op == 'literal':
+            return self.term(args[0], current)
         ref = reference(expr)
         if ref is not None:
             i = self.index.plan.fields[ref.index].id

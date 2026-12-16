@@ -265,13 +265,34 @@ class Assignments(TestCase):
             self.assertEqual(encode(Packet(xs=iter([1, 2]))), raw)
             self.assertEqual(decode(raw).prefix, 0)
 
-    def test_conditional_layout_cannot_publish_a_patch_to_its_sibling(self):
+    def test_fixed_count_unblocks_both_conditional_layouts(self):
         class Packet(Struct):
             fields = [
                 'n' / UInt8 << (this.flag + countof(this.xs)),
                 'flag' / UInt8,
                 'body' / (Bytes(this.n) @ this.flag | UInt8),
                 'xs' / UInt8 * 2,
+            ]
+
+        plan = str(graph(Packet, encoding=True))
+        self.assertLess(plan.index('offset(this.n)'), plan.index('ENTER body'))
+        for encode, decode in self.codecs(Packet):
+            for flag, body, raw in [
+                (0, 7, b'\x02\x00\x07\x04\x05'),
+                (1, b'abc', b'\x03\x01abc\x04\x05'),
+            ]:
+                self.assertEqual(encode(Packet(flag=flag, body=body, xs=[4, 5])), raw)
+                self.assertEqual(decode(raw).body, body)
+                with self.assertRaises(EncodeError):
+                    encode(Packet(flag=flag, body=body, xs=[4]))
+
+    def test_dynamic_count_is_not_published_by_one_branch(self):
+        class Packet(Struct):
+            fields = [
+                'n' / UInt8 << (this.flag + countof(this.xs)),
+                'flag' / UInt8,
+                'body' / (Bytes(this.n) @ this.flag | UInt8),
+                'xs' / UInt8 * MANY,
             ]
 
         with self.assertRaisesRegex(ValueError, 'assignment'):

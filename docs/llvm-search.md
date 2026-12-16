@@ -130,7 +130,7 @@ assert encode(SizedPair(items=[Child(n=1), Child(n=2)])) == bytes.fromhex('01 00
 
 - 面向 64 位 CPython。原生解码入口接受 bytes，装饰器也会将 bytearray 和 memoryview 转成 bytes。解码结果为首个完整匹配的普通 Struct 实例。对象分配跳过初始化，要求使用默认的 `__new__`。`decode_into` 在所选后端解码成功后更新原对象。
 - 支持 1 到 63 位无符号整数，大端任意位宽，小端支持单字节以内及整字节宽度。字节串的起点须按字节对齐。支持条件分支、重复、嵌套 Struct、对齐、填充和长度断言。
-- 表达式支持前序标量引用、当前标量、`branchof`、`sizeof`、`bitsizeof`、`countof`、`pos`、重复元素下标 `i`、比较、按位运算、常量位移（0 至 62 位）、加法、乘法和正整数常量除数的整除与取模。重复结果支持与空列表比较和首项标量访问。数值域为非负的有符号 64 位范围。暂未覆盖有符号字段、任意索引、完整 Expr 和赋值以外的一般前向引用。
+- 表达式支持前序标量引用、当前标量、`branchof`、`sizeof`、`bitsizeof`、`countof`、`pos`、重复元素下标 `i`、比较、按位运算、常量位移（0 至 62 位）、加法、乘法和正整数常量除数的整除与取模。重复结果支持与空列表比较和首项标量访问。数值域为非负的有符号 64 位范围。前向引用支持赋值以及同一 Struct 内可延迟的 `match` 和 `Assert`。暂未覆盖有符号字段、任意索引和完整 Expr。
 - 不支持的声明会报告编译错误。Python 和 LLVM 都会拒绝仍定义旧版 `next()` 的扩展。依赖运行时位置的限制如 Bytes 未对齐，在执行时抛出异常。不会自动回退到 Python。普通匹配失败会回溯，内存分配和表达式错误直接传播。
 - 每个结果头占 40 字节，回溯记录在解码时占 40 字节、编码时占 48 字节，另有字段索引、元素计数与预留容量。多解输入仍可能产生指数级搜索，动态次数和总内存还没有独立的资源上限。
 
@@ -140,7 +140,8 @@ assert encode(SizedPair(items=[Child(n=1), Child(n=2)])) == bytes.fromhex('01 00
 |---|---|
 | [ir.py](../src/structjit/ir.py) | 定义搜索图、基础格式和结果表 |
 | [dependencies.py](../src/structjit/dependencies.py) | 提取绑定表达式引用的字段属性，供回填调度与约束分析共用 |
-| [assignment.py](../src/structjit/assignment.py) | 绑定字段引用、安排输入取值和延迟赋值 |
+| [static.py](../src/structjit/static.py) | 构图前推导长度和次数，化简赋值 |
+| [assignment.py](../src/structjit/assignment.py) | 绑定字段引用、安排输入取值、延迟赋值与检查 |
 | [lower.py](../src/structjit/lower.py) | 把声明转换为搜索图，绑定表达式和进程内引用 |
 | [optimizer/](../src/structjit/optimizer/) | 区间传播、推导必要条件和改写图 |
 | [compiler.py](../src/structjit/llvm/compiler.py) | 声明各个结构的函数，生成编解码入口 |

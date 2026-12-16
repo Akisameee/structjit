@@ -16,7 +16,7 @@ from ..lower import bind_graph
 from ..optimizer import optimize_plans
 
 # Bump for incompatible code generation, reference recipes, or record layouts.
-ABI = 7
+ABI = 9
 _HEADER = struct.Struct('>II')
 _FIXED = {
     'missing': MISSING,
@@ -64,7 +64,7 @@ class Layout:
             self.plans[cls] = bound.graph
             pending.extend(reversed(bound.children))
         if optimize:
-            self.plans = optimize_plans(self.plans, self.bindings, root)
+            self.plans = optimize_plans(self.plans, self.bindings)
         self.classes = tuple(self.plans)
         self.signature = tuple(self._plan(cls) for cls in self.classes)
 

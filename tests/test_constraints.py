@@ -28,7 +28,7 @@ class ConstraintsTests(TestCase):
 
         self.assertEqual(analyze(graph(Packet)).fields[0].value, Interval(8, 8))
 
-    def test_local_pruning_does_not_cross_opaque_checks(self):
+    def test_later_opaque_checks_allow_length_pruning(self):
         from structjit import value
 
         class Packet(Struct):
@@ -46,11 +46,11 @@ class ConstraintsTests(TestCase):
 
         self.assertIn('ctx.size_bits +', str(optimize(graph(Packet))))
 
-    def test_nested_repeat_with_unsafe_extent_is_opaque(self):
+    def test_nested_repeat_skips_unsupported_suffix_rewrite(self):
         class Packet(Struct):
             fields = ['n' / UInt8, 'xs' / ((UInt8 * this.n) * 4)[this.n]]
 
-        self.assertNotIn('ctx.opaque_items', str(optimize(graph(Packet, encoding=True))))
+        self.assertNotIn('ctx.size_bits +', str(optimize(graph(Packet, encoding=True))))
 
     def test_relations_propagate_in_both_directions(self):
         class Packet(Struct):
@@ -147,7 +147,7 @@ class ConstraintsTests(TestCase):
         self.assertEqual(facts.fields[0].value, Interval(0, 3))
         self.assertEqual(facts.size, Interval(8, 56))
 
-    def test_unsafe_evaluations_block_early_rejection(self):
+    def test_later_index_access_does_not_block_early_rejection(self):
         from structjit import value
 
         class Data(Struct):
@@ -157,4 +157,4 @@ class ConstraintsTests(TestCase):
                 Assert(this.n < 1),
             ]
 
-        self.assertIs(optimize(graph(Data)), graph(Data))
+        self.assertIn('this.n <= 0', str(optimize(graph(Data))))

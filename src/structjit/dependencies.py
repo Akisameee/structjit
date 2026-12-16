@@ -10,7 +10,6 @@ class Attr(Enum):
     INPUT = 'input'
     VALUE = 'value'
     START = 'start'
-    END = 'end'
     SIZE = 'size'
     COUNT = 'count'
     BRANCH = 'branch'
@@ -32,27 +31,33 @@ _PROPERTIES = {
 }
 
 
-def reference(expr):
-    """Recognize a bound field read. Measuring a field does not read its value."""
+def reference(expr, indices=None):
+    """Resolve field properties before or after binding the local names."""
     if not isinstance(expr, Expr):
         return None
     op, args = expr._op, expr._args
     if op == 'field':
         return Ref(args[0], Attr.VALUE)
+    if indices is not None and op == '.' and args[0]._op == 'this':
+        return Ref(indices[args[1]], Attr.VALUE) if args[1] in indices else None
     if op in _PROPERTIES:
-        return Ref(args[0]._args[0], _PROPERTIES[op])
+        field = args[0]
+        if field._op == 'field':
+            return Ref(field._args[0], _PROPERTIES[op])
+        if indices is not None and field._args[1] in indices:
+            return Ref(indices[field._args[1]], _PROPERTIES[op])
     if op in ('input_size', 'input_count', 'input_hint'):
         return Ref(args[0], Attr.INPUT)
     return None
 
 
-def reads(expr):
+def reads(expr, indices=None):
     """Yield direct properties, leaving dynamic context local to the operation."""
     if not isinstance(expr, Expr):
         return
-    ref = reference(expr)
+    ref = reference(expr, indices)
     if ref is not None:
         yield ref
     else:
         for arg in expr._args:
-            yield from reads(arg)
+            yield from reads(arg, indices)

@@ -32,8 +32,10 @@ from .nodes import (
     StructNode,
     StructRefNode,
 )
+from .static import StaticLayout
 
 ctx = Expr('ctx')
+input_value = Expr('input')
 
 
 def _condition(expr):
@@ -53,11 +55,17 @@ def bind_graph(cls, *, encoding=False):
     key = '_encode_graph' if encoding else '_decode_graph'
     cached = vars(cls).get(key)
     if cached is not None:
-        fields, bounds, plan = cached
+        fields, bounds, plan, dependencies = cached
         if fields is cls.fields and bounds is cls._bounds:
-            return plan
-    plan = _Builder(cls, encoding).build()
-    setattr(cls, key, (cls.fields, cls._bounds, plan))
+            if not dependencies or all(
+                child.fields is layout and child._bounds is limits
+                for child, (layout, limits) in dependencies.items()
+            ):
+                return plan
+    builder = _Builder(cls, encoding)
+    plan = builder.build()
+    dependencies = builder.static.dependencies if builder.static else {}
+    setattr(cls, key, (cls.fields, cls._bounds, plan, dependencies))
     return plan
 
 
@@ -75,6 +83,23 @@ class _Builder:
         self.path = []
         self.assignments = Assignments(root.fields, encoding)
         self.types = ExprTypes(root)
+        self.sources = {
+            index: self.bind(field.node.assign, forward=True)
+            for index, field in enumerate(self.assignments.fields)
+            if isinstance(field.node.assign, Expr)
+        }
+        self.static = None
+        if self.sources or any(
+            type(field.node.assign) is int
+            or (
+                isinstance(field.node, ChoiceNode)
+                and any(isinstance(part.assign, Expr) for _, part in field.node.branches)
+            )
+            for field in self.assignments.fields
+        ):
+            self.static = StaticLayout(
+                self.assignments.fields, self.assignments.indices, self.sources,
+            )
 
     def block(self):
         self.ops.append([])
@@ -90,6 +115,7 @@ class _Builder:
         candidate=None,
         *,
         forward=False,
+        post=False,
         current=None,
         needed=None,
     ):
@@ -100,11 +126,11 @@ class _Builder:
             field = args[0]
             if field._op != 'field':
                 name = field._args[1]
-                if not forward and name not in self.names:
+                if not forward and not post and name not in self.names:
                     raise NameError(f'this.{name} is not available here')
                 expr = self.assignments.measure(op, name)
                 field = expr._args[0]
-            if not forward and op in ('sizeof', 'bitsizeof'):
+            if not forward and not post and op in ('sizeof', 'bitsizeof'):
                 # Bind the end at the point of emission. A future field record
                 # might still contain a start from a failed candidate.
                 following = field._args[0] + 1
@@ -125,17 +151,14 @@ class _Builder:
                     return Expr('i', (depth,))
         if op == '.' and args[0]._op == 'this':
             name = args[1]
-            if forward:
+            if forward or (post and name in self.assignments.indices):
                 return self.assignments.field(name)
             if name in self.names:
                 index = self.names[name]
-                if needed is None:
-                    self.assignments.require_value(index)
-                elif index in self.assignments.pending:
-                    needed[index] = None
+                self.assignments.require_value(index, needed=needed)
                 return self.assignments.field(name)
         return Expr(op, tuple(
-            self.bind(arg, candidate, forward=forward, current=current, needed=needed)
+            self.bind(arg, candidate, forward=forward, post=post, current=current, needed=needed)
             for arg in args
         ))
 
@@ -167,16 +190,25 @@ class _Builder:
         )
         return BoundGraph(plan, self.root, tuple(self.children), self.defaults)
 
+    def guard(self, at, expr):
+        after = self.block()
+        self.link(at, Edge(after, _condition(expr)))
+        return after
+
     def checks(self, at, assertions, candidate=None, *, skip_absent=False):
         for assertion in assertions:
-            expr = self.bind(assertion.expr, candidate)
-            if assertion.kind != 'match':
+            if assertion.kind == 'match':
+                expr = self.bind(assertion.expr, candidate, post=True)
+                if self.assignments.defer_check(expr, self.path, skip_absent=skip_absent):
+                    continue
+                current = self.path[0] if len(self.path) == 1 else None
+                expr = self.bind(expr, current=current)
+            else:
+                expr = self.bind(assertion.expr, candidate)
                 expr = Expr(assertion.kind, (ctx.size_bits, expr))
             if skip_absent:
                 expr = Expr('or', (ctx.absent, expr))
-            after = self.block()
-            self.link(at, Edge(after, _condition(expr)))
-            at = after
+            at = self.guard(at, expr)
         return at
 
     def lower(self, at, node, role, index=0, *, name=None, progress=False):
@@ -201,22 +233,19 @@ class _Builder:
             self.assignments.publish(index, Attr.START)
         self.path.append(site)
         self.ops[at].append(Op(OpType.ENTER, site))
-        checks, immediate, deferred = node.assertions, None, False
+        checks = node.assertions
+        source = input_value if self.encoding else None
         if fixed:
             checks = (Assert(value == assignment), *checks)
         elif isinstance(assignment, Expr):
-            source = self.bind(assignment, forward=True)
-            checks, immediate, deferred = self.assignments.prepare(node, self.path, source)
-            if immediate is not None:
-                if self.encoding:
-                    immediate = self.bind(immediate)
-                else:
-                    checks = (Assert(value == immediate), *checks)
-                    immediate = None
+            expr = self.sources[index] if role is Role.FIELD else self.bind(assignment, forward=True)
+            immediate = self.assignments.prepare(node, self.path, expr, self.static)
+            if self.encoding:
+                source = self.bind(immediate)
+            elif immediate is not None:
+                checks = (Assert(value == immediate), *checks)
         if isinstance(node, ChoiceNode):
             at, result = self.choice(at, node)
-            if role is Role.FIELD:
-                checks = self.assignments.choice_checks(site, node.branches, checks)
         elif isinstance(node, RepeatNode):
             at, result = self.repeat(at, site, node)
         elif isinstance(node, (StructNode, StructRefNode)):
@@ -225,14 +254,12 @@ class _Builder:
             at = self.call(at, site)
             result = Result(ResultType.STRUCT, target=child)
         else:
-            result = self.primitive(at, site, node, immediate, deferred)
+            result = self.primitive(at, site, node, source)
         self.results[site.id] = result
         if role is Role.FIELD:
             at = self.emit_actions(at, self.assignments.resolve(site), site)
         candidate = None if isinstance(node, EmptyNode) else site.id
-        at = self.checks(
-            at, checks, candidate, skip_absent=isinstance(node, ChoiceNode),
-        )
+        at = self.checks(at, checks, candidate, skip_absent=isinstance(node, ChoiceNode))
         self.path.pop()
         if progress:
             append = self.block()
@@ -249,47 +276,41 @@ class _Builder:
         if needed:
             consumer = Ref(self.path[0].index, attr)
             at = self.emit_actions(at, self.assignments.demand(needed, consumer))
+        if self.static is not None:
+            operands = tuple(self.fold_extent(expr) for expr in operands)
         return at, operands
 
+    def fold_extent(self, expr):
+        if not isinstance(expr, Expr):
+            return expr
+        # Never turn a forward layout reference into an implicit constant.
+        if self.assignments.missing(expr, self.assignments.indices):
+            return expr
+        exact = self.static.term(expr).exact
+        if exact is None or exact >= 1 << 63:
+            return expr
+        return exact
+
     def emit_actions(self, at, actions, current=None):
-        for action, after_write in actions:
+        for action in actions:
             if isinstance(action, Assert):
-                at = self.checks(at, (action,))
+                at = self.guard(at, self.bind(action.expr, current=current))
                 continue
             target = action.target
             field = self.assignments.field(target.name)
-            expected = self.bind(action.expr, current=current)
-            if action.selected is not None:
+            if action.branch is not None:
+                selected = self.assignments.measure('branchof', target.name) == action.branch
                 apply, join = self.block(), self.block()
-                self.link(at, Edge(apply, action.selected, commit=True), Edge(join))
+                self.link(at, Edge(apply, selected, commit=True), Edge(join))
                 at = apply
-            if action.wire is not None:
-                start = Expr('offset', (field,))
-                self.transfer(at, target, action.wire, (), expected, start=start)
-                at = self.patch_checks(at, action.checks, action.selected)
-            else:
-                at = self.checks(at, (Assert(field == expected),))
-            if action.selected is not None:
+            source = self.bind(action.source, current=current)
+            self.transfer(at, target, action.wire, (), source, start=Expr('offset', (field,)))
+            if action.branch is not None:
                 self.link(at, Edge(join))
                 at = join
-            at = self.patch_checks(at, after_write)
         return at
 
-    def patch_checks(self, at, checks, selected=None):
-        # A check may read a field that the patch itself just made calculable.
-        # It consumes both values but does not participate in producing them.
-        for check in checks:
-            needed = {}
-            expr = self.bind(check.expr, needed=needed)
-            if needed:
-                self.assignments.wait_check(expr, needed, selected)
-            else:
-                after = self.block()
-                self.link(at, Edge(after, _condition(expr)))
-                at = after
-        return at
-
-    def primitive(self, at, site, node, immediate, deferred):
+    def primitive(self, at, site, node, source):
         extent = ()
         if isinstance(node, IntegerNode):
             wire = Wire(WireType.INTEGER, node.bits, node.signed, node.endian)
@@ -306,8 +327,8 @@ class _Builder:
             wire = Wire(WireType.EMPTY)
         else:
             raise NotImplementedError(f'cannot lower {type(node).__name__}')
-        if not deferred:
-            self.transfer(at, site, wire, extent, immediate)
+        if not self.encoding or source is not None:
+            self.transfer(at, site, wire, extent, source)
         if wire.type is not WireType.EMPTY:
             self.ops[at].append(Op(OpType.ADVANCE, site, extent, wire))
         if wire.type is WireType.BYTES:
@@ -316,16 +337,15 @@ class _Builder:
             return Result(ResultType.NONE, scalar=True)
         return Result(ResultType.INTEGER, scalar=True)
 
-    def transfer(self, at, site, wire, extent, assignment, *, start=pos):
+    def transfer(self, at, site, wire, extent, source, *, start=pos):
         """A SET targets this site, while its source can refer to the active candidate."""
         slot = Expr('value', (site.id,))
         if wire.type is WireType.EMPTY:
-            source = Expr('input') if self.encoding else Expr('literal', (None,))
+            source = input_value if self.encoding else Expr('literal', (None,))
             self.ops[at].append(Op(OpType.SET, site, (slot, source), wire))
             return
         span = Expr('buffer', (start, wire.width(extent)))
         if self.encoding:
-            source = Expr('input') if assignment is None else Expr('assigned', (assignment,))
             self.ops[at].append(Op(OpType.SET, site, (slot, source), wire))
             self.ops[at].append(Op(OpType.SET, site, (span, slot), wire))
         elif wire.checked or wire.type not in (WireType.PADDING, WireType.ALIGN):
