@@ -2,8 +2,12 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import TYPE_CHECKING
 
-from .expr import Expr
+from .expr import Expr, ExprOp
+
+if TYPE_CHECKING:
+    from .constraints import Constraints
 
 
 class OpType(Enum):
@@ -61,9 +65,9 @@ class Wire:
         if self.type is WireType.INTEGER:
             return self.bits
         if self.type is WireType.BYTES:
-            return Expr('byte_bits', inputs)
+            return Expr(ExprOp.BYTE_BITS, inputs)
         if self.type is WireType.ALIGN:
-            return Expr('align_bits', inputs)
+            return Expr(ExprOp.ALIGN_BITS, inputs)
         return inputs[0]
 
     def describe(self, inputs):
@@ -83,7 +87,6 @@ class Result:
     type: ResultType
     parts: tuple[int, ...] = ()
     target: int | None = None
-    scalar: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +104,12 @@ class Op:
     site: Site | None = None
     inputs: tuple = ()
     wire: Wire | None = None
+    origin: str | None = None
 
     def __post_init__(self):
         if self.type is OpType.SET:
             target, source = self.inputs
-            if not isinstance(target, Expr) or target._op not in ('value', 'buffer'):
+            if not isinstance(target, Expr) or target._op not in (ExprOp.VALUE, ExprOp.BUFFER):
                 raise TypeError('SET requires a writable value or buffer')
             if not isinstance(source, Expr):
                 raise TypeError('SET source must be an expression')
@@ -116,6 +120,7 @@ class Edge:
     target: int
     guard: Expr | None = None
     commit: bool = False
+    origin: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,9 +135,18 @@ class Graph:
     encoding: bool
     blocks: tuple[Block, ...]
     fields: tuple[Site, ...]
-    results: tuple[Result, ...]
     children: tuple[str, ...]
+    constraints: 'Constraints'
+    loop_limits: tuple[tuple[int, str, Expr | int], ...]
     entry: int = 0
+
+    @property
+    def results(self):
+        return self.constraints.results
+
+    @property
+    def shapes(self):
+        return self.constraints.shapes
 
     def __str__(self):
         direction = 'encode' if self.encoding else 'decode'

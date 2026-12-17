@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from ..errors import DecodeError, EncodeError
-from ..expr import MISSING, Expr, evaluate
+from ..expr import MISSING, Expr, ExprOp, evaluate, rewrite
 from ..ir import DefaultType, OpType, Role, WireType
 from ..lower import bind_graph
 from .bits import little_wire, read, unpack, write
@@ -151,7 +151,7 @@ class Search:
         if self.encoding:
             if isinstance(base.source, plan.root):
                 base.source = vars(base.source)
-            elif not isinstance(base.source, Mapping):
+            elif not isinstance(base.source, dict):
                 return False
         base.records = [None] * len(plan.graph.fields)
         base.floor = len(self.stack)
@@ -192,6 +192,10 @@ class Search:
                         cell = self.execute(op, cell, base, plan)
                     except _RejectCandidate:
                         cell = None
+                    except Exception as exc:
+                        if op.origin:
+                            exc.add_note(op.origin)
+                        raise
                     if cell is None:
                         break
                 if cell is None:
@@ -217,6 +221,10 @@ class Search:
                         continue
                 except _RejectCandidate:
                     break
+                except Exception as exc:
+                    if edge.origin:
+                        exc.add_note(edge.origin)
+                    raise
                 if not edge.commit and i + 1 < len(edges):
                     self.stack.append(_Checkpoint(self.at, cell, pc, i + 1, len(self.undo)))
                 pc = edge.target
@@ -306,22 +314,23 @@ class Search:
         return base.generated[site.id]
 
     def prepare(self, expr, base, plan):
-        if not isinstance(expr, Expr):
-            return expr
-        if expr._op in ('input_size', 'input_count'):
-            index, name = expr._args
+        def snapshot(term):
+            if term._op not in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT):
+                return None
+            index, name = term._args
             site = plan.graph.fields[index]
             source = base.source.get(name, MISSING)
             if source is MISSING:
                 source = self.default(site, base, plan)
-            if expr._op == 'input_size':
+            if term._op == ExprOp.INPUT_SIZE:
                 if not isinstance(source, bytes):
                     raise _RejectCandidate
                 return len(source)
             if not isinstance(source, Iterable) or isinstance(source, (str, Mapping)):
                 raise _RejectCandidate
             return len(self.sequence(source))
-        return Expr(expr._op, tuple(self.prepare(arg, base, plan) for arg in expr._args))
+
+        return rewrite(expr, snapshot)
 
     def eval(self, expr, cell, base):
         return evaluate(expr, _Context(base, cell, self.at, len(self.stack)))
@@ -333,9 +342,9 @@ class Search:
         return result
 
     def bit_width(self, width, cell, base):
-        if isinstance(width, Expr) and width._op == 'byte_bits':
+        if isinstance(width, Expr) and width._op == ExprOp.BYTE_BITS:
             return self.size(width._args[0], cell, base) * 8
-        if isinstance(width, Expr) and width._op == 'align_bits':
+        if isinstance(width, Expr) and width._op == ExprOp.ALIGN_BITS:
             unit = self.size(width._args[0], cell, base)
             if unit <= 0:
                 raise _RejectCandidate
@@ -354,11 +363,11 @@ class Search:
 
     def span(self, expr, cell, base):
         offset, length = expr._args
-        start = self.at if offset._op == 'pos' else base.start + self.size(offset, cell, base)
+        start = self.at if offset._op == ExprOp.POS else base.start + self.size(offset, cell, base)
         width = self.bit_width(length, cell, base)
         if start < base.start or width < 0:
             raise _RejectCandidate
-        if offset._op == 'pos':
+        if offset._op == ExprOp.POS:
             cell.width = width
         elif start + width > self.at:
             raise _RejectCandidate
@@ -368,24 +377,26 @@ class Search:
         site, wire = op.site, op.wire
         dest, source = op.inputs
         target = base.records[site.index] if site.role is Role.FIELD else cell
-        if dest._op == 'buffer':
+        if dest._op == ExprOp.BUFFER:
             start, end = self.span(dest, cell, base)
-            data = target.value if source._op == 'value' else self.eval(source, cell, base)
+            data = target.value if source._op == ExprOp.VALUE else self.eval(source, cell, base)
             self.store_buffer(wire, start, end, data)
             return
-        if source._op == 'buffer':
+        if source._op == ExprOp.BUFFER:
             start, end = self.span(source, cell, base)
             self.ensure(end)
             result = self.load_buffer(wire, start, end)
-        elif source._op == 'input':
+        elif source._op == ExprOp.INPUT:
             result = target.source
             if wire.type is WireType.EMPTY:
                 if result is not MISSING and result is not None:
                     raise _RejectCandidate
                 result = None
+            elif wire.type is WireType.BYTES and not isinstance(result, bytes):
+                raise _RejectCandidate
             elif wire.type in (WireType.PADDING, WireType.ALIGN) and result is MISSING:
                 result = 0
-        elif source._op == 'assigned':
+        elif source._op == ExprOp.ASSIGNED:
             result = self.eval(self.prepare(source._args[0], base, plan), cell, base)
             supplied = target.source
             if supplied is not MISSING and (not isinstance(supplied, int) or supplied != result):
@@ -409,7 +420,7 @@ class Search:
     def store_buffer(self, wire, start, end, data):
         width = end - start
         if wire.type is WireType.BYTES:
-            if not isinstance(data, bytes) or len(data) * 8 != width:
+            if len(data) * 8 != width:
                 raise _RejectCandidate
             self.ensure(end)
             if start % 8 == 0:

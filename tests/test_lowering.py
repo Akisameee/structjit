@@ -94,7 +94,9 @@ class LoweringTests(TestCase):
             fields = ['children' / Child * 2, 'end' / UInt8 << 255]
 
         encoder, decoder = Layout(Frame, True), Layout(Frame, False)
-        Frame.fields = Child.fields = None
+        # Deliberately bypass the public freeze to detect backend declaration reads.
+        for cls in (Frame, Child):
+            type.__setattr__(cls, 'fields', None)
         with TemporaryDirectory() as tmp:
             for warm in (False, True):
                 enc = NativeModule(encoder, API | ENCODE_API, Path(tmp), Compiler)

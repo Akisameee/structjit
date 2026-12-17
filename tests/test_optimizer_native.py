@@ -215,3 +215,34 @@ class NativeOptimizerTests(TestCase):
         self.assertFalse(opt.hit)
         self.assertTrue(self.native(Packet, True).hit)
         self.assertTrue(self.native(Packet, False).hit)
+
+    def test_enclosing_length_prunes_without_explicit_header(self):
+        class Frame(Struct):
+            max_len = 7
+            fields = [
+                'n' / UInt8 << sizeof(this.items),
+                'items' / (UInt8 | UInt16) * 4,
+            ]
+
+        class Trap:
+            @property
+            def __class__(self):
+                raise RuntimeError('unreachable fourth item')
+
+        encoders = [self.native(Frame, flag, True).function('encode') for flag in (False, True)]
+        for n, values in product([None, 4, 5, 6, 7], product((0, 256), repeat=4)):
+            obj = Frame(items=values) if n is None else Frame(n=n, items=values)
+            try:
+                expected = bytes(obj)
+            except EncodeError:
+                for encode in encoders:
+                    with self.assertRaises(EncodeError):
+                        encode(obj)
+            else:
+                for encode in encoders:
+                    self.assertEqual(encode(obj), expected)
+        self.compare(Frame, (bytes([n]) + bytes(k) for n, k in product(range(3, 10), range(10))))
+        with self.assertRaises(EncodeError):
+            encoders[1](Frame(items=[256, 256, 256, Trap()]))
+        with self.assertRaisesRegex(RuntimeError, 'fourth item'):
+            encoders[1](Frame(items=[1, 2, 3, Trap()]))

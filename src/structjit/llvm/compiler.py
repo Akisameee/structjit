@@ -92,15 +92,12 @@ class EntryEmitter(Emitter):
         dispatch = b.switch(status, release)
         dispatch.add_case(I32(1), success)
         failures = [
-            (0, EncodeError, f'{plan.name}: no byte-aligned encoding')
-            if encoding else (0, DecodeError, f'{plan.name}: no complete match'),
-            (-2, TypeError, 'missing value in numeric expression'),
-            (-3, IndexError, 'list index out of range'),
-            (-4, OverflowError, 'expression exceeds the LLVM integer range'),
-            (-5, NotImplementedError, 'LLVM Bytes requires byte alignment'),
+            ((EncodeError, f'{plan.name}: no byte-aligned encoding'), 0)
+            if encoding else ((DecodeError, f'{plan.name}: no complete match'), 0),
+            *self.compiler.failures.items(),
         ]
         paths = [(NULL, b.block)]
-        for code, exc, message in failures:
+        for (exc, message), code in failures:
             target = self.block('raise')
             dispatch.add_case(I32(code), target)
             b.position_at_end(target)
@@ -137,6 +134,7 @@ class Compiler:
         self.api = API | ENCODE_API if encoding else API
         self.root = cls
         self.references = {}
+        self.failures = {}
         self.module = ir.Module(name='StructEncode' if encoding else 'StructSearch')
         self.plans = layout.plans
         self.factories = {

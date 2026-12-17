@@ -4,10 +4,10 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 
-from .dependencies import Attr, Ref, reads, reference
-from .expr import Expr
+from .dependencies import Attr, Ref, reference, references
+from .expr import Expr, ExprOp, rewrite
 from .ir import Role, Site, Wire, WireType
-from .nodes import Assert, BytesNode, ChoiceNode, EmptyNode, IntegerNode, RepeatNode
+from .nodes import BytesNode, ChoiceNode, RepeatNode
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,39 +16,28 @@ class Patch:
     source: Expr
     wire: Wire
     branch: int | None
+    origin: str
 
 
-def _scalar(node):
-    if isinstance(node, ChoiceNode):
-        return all(_scalar(child) for _, child in node.branches)
-    return isinstance(node, (IntegerNode, EmptyNode))
+@dataclass(frozen=True, slots=True)
+class Check:
+    expr: Expr
+    origin: str
 
 
-def _uses(expr, op):
-    return isinstance(expr, Expr) and (
-        expr._op == op or any(_uses(arg, op) for arg in expr._args)
-    )
-
-
-def _replace(expr, rewrite):
-    if not isinstance(expr, Expr):
+def only_selected(target, branch, expr):
+    if branch is None:
         return expr
-    result = rewrite(expr)
-    if result is not None:
-        return result
-    return Expr(expr._op, tuple(_replace(arg, rewrite) for arg in expr._args))
+    inactive = Expr(ExprOp.BRANCHOF, (target,)) != branch
+    return Expr(ExprOp.OR, (inactive, expr))
 
 
 class Assignments:
     """One queue per Struct. A ready action emits IR once, executed on each retry."""
 
-    def __init__(self, fields, encoding):
-        self.fields = tuple(field for field in fields if not isinstance(field, Assert))
-        self.indices = {
-            field.name: index
-            for index, field in enumerate(self.fields)
-            if field.name is not None
-        }
+    def __init__(self, analysis, encoding):
+        self.analysis = analysis
+        self.fields = analysis.fields
         self.encoding = encoding
         self.available = set()
         self.waiting = defaultdict(list)
@@ -57,26 +46,8 @@ class Assignments:
         # Only outstanding writes are indexed here, by field and direct branch.
         self.patches = defaultdict(dict)
 
-    def field(self, name):
-        if name not in self.indices:
-            raise NameError(f'unknown assignment source this.{name}')
-        return Expr('field', (self.indices[name], name))
-
-    def measure(self, kind, name):
-        field = self.field(name)
-        node = self.fields[field._args[0]].node
-        if kind == 'countof' and not isinstance(node, RepeatNode):
-            raise TypeError(f'countof requires a repeated field, got this.{name}')
-        if kind == 'branchof' and not isinstance(node, ChoiceNode):
-            raise TypeError(f'branchof requires a choice field, got this.{name}')
-        return Expr(kind, (field,))
-
-    def missing(self, expr, indices=None):
-        return {
-            ref: None
-            for ref in reads(expr, indices)
-            if ref not in self.available
-        }
+    def missing(self, refs):
+        return {ref: None for ref in refs if ref not in self.available}
 
     def require_value(self, index, consumer=None, *, needed=None):
         if Ref(index, Attr.VALUE) not in self.available:
@@ -113,24 +84,22 @@ class Assignments:
         if self.waiting:
             raise ValueError('unresolved assignment dependencies')
 
-    def comparison(self, target, expected, branch):
-        check = self.field(target.name) == expected
-        if branch is not None:
-            inactive = self.measure('branchof', target.name) != branch
-            check = Expr('or', (inactive, check))
-        return Assert(check)
+    def comparison(self, target, expected, branch, origin):
+        field = self.analysis.field(target.name)
+        return Check(only_selected(field, branch, field == expected), origin)
 
-    def prepare(self, node, path, expr, layout):
+    def prepare(self, node, path, info, origin):
         """Schedule a single assigned SET or compare a value read from the wire."""
         target = path[0]
-        if any(ref.index == target.index for ref in reads(expr)):
+        if any(ref.index == target.index for ref in info.refs):
             raise ValueError(f'self-referential assignment to {target.name}')
 
-        missing = self.missing(expr)
-        if layout is not None and not node.signed:
-            folded = layout.simplify(expr, target.index)
+        expr = info.expr
+        missing = self.missing(info.refs)
+        if not node.signed:
+            folded = info.simplified(target.index)
             if folded is not expr:
-                deps = self.missing(folded)
+                deps = self.missing(references(folded))
                 # A later count field must not replace an input measurement
                 # that can already supply a length needed by an earlier field.
                 if (
@@ -140,7 +109,7 @@ class Assignments:
                 ):
                     expr, missing = folded, deps
         if not missing:
-            return Expr('assigned', (expr,)) if self.encoding else expr
+            return Expr(ExprOp.ASSIGNED, (expr,)) if self.encoding else expr
 
         branch = None
         if len(path) == 2 and path[-1].role is Role.BRANCH:
@@ -150,11 +119,11 @@ class Assignments:
 
         early = self.from_input(expr, missing) if self.encoding else None
         if not self.encoding or early is not None:
-            self.enqueue(self.comparison(target, expr, branch), missing)
-            return None if early is None else Expr('assigned', (early,))
+            self.enqueue(self.comparison(target, expr, branch, origin), missing)
+            return None if early is None else Expr(ExprOp.ASSIGNED, (early,))
 
         wire = Wire(WireType.INTEGER, node.bits, node.signed, node.endian)
-        self.enqueue(Patch(target, Expr('assigned', (expr,)), wire, branch), missing)
+        self.enqueue(Patch(target, Expr(ExprOp.ASSIGNED, (expr,)), wire, branch, origin), missing)
         return None
 
     def enqueue(self, action, missing):
@@ -176,37 +145,33 @@ class Assignments:
             and path[-1].index in self.patches[path[0].index]
         )
 
-    def defer_check(self, expr, path, *, skip_absent):
-        """A field or direct alternative may promote a scalar check to Struct exit.
-
-        An item, cursor or deeper alternative has no stable record at that exit.
-        Checks that are ready stay on the original edge, including inside loops.
-        """
-        if not self.missing(expr) and not (self.awaits_patch(path) and _uses(expr, 'value')):
+    def defer_check(self, info, expr, path, origin):
+        """Promote a check only if its active candidate has a stable record."""
+        pending_value = ExprOp.VALUE in info.context and self.awaits_patch(path)
+        if not pending_value and not self.missing(info.refs):
             return False
-        if _uses(expr, 'pos') or _uses(expr, 'i'):
+        if info.context.intersection((ExprOp.POS, ExprOp.INDEX_VAR)):
             raise ValueError('deferred assertion cannot move a position or index')
         if path:
             target = path[0]
-            if target.name is None or len(path) > 2 or (
-                len(path) == 2 and path[-1].role is not Role.BRANCH
+            if (
+                target.name is None
+                or len(path) > 2
+                or (len(path) == 2 and path[-1].role is not Role.BRANCH)
             ):
                 raise ValueError('deferred assertion cannot leave this candidate scope')
-            if _uses(expr, 'value'):
-                field = self.field(target.name)
-                expr = _replace(expr, lambda term: field if term._op == 'value' else None)
+            field = self.analysis.field(target.name)
+            expr = rewrite(expr, lambda term: field if term._op == ExprOp.VALUE else None)
             if len(path) == 2:
-                inactive = self.measure('branchof', target.name) != path[-1].index
-                expr = Expr('or', (inactive, expr))
-            elif skip_absent:
-                branches = self.fields[target.index].node.branches
-                if isinstance(branches[-1][1], EmptyNode):
-                    absent = self.measure('branchof', target.name) == len(branches) - 1
-                    expr = Expr('or', (absent, expr))
-        for ref in reads(expr):
-            if ref.attr is Attr.VALUE and not _scalar(self.fields[ref.index].node):
-                raise ValueError('deferred assertion requires stable scalar field references')
-        self.enqueue(Assert(expr), self.missing(expr))
+                expr = only_selected(field, path[-1].index, expr)
+        # The injected absence test only needs the result tag. Only user
+        # operands must remain readable as scalars after the candidate ends.
+        indices = {ref.index for ref in info.refs if ref.attr is Attr.VALUE}
+        if ExprOp.VALUE in info.context:
+            indices.add(path[0].index)
+        if any(not self.analysis.scalar(index) for index in indices):
+            raise ValueError('deferred assertion requires stable scalar field references')
+        self.enqueue(Check(expr, origin), self.missing(references(expr)))
         return True
 
     def input_measure(self, ref):
@@ -225,11 +190,11 @@ class Assignments:
                 return None
             args = term._args[0]._args
             if ref.attr is Attr.COUNT:
-                return Expr('input_count', args)
-            size = Expr('input_size', args)
-            return size * 8 if term._op == 'bitsizeof' else size
+                return Expr(ExprOp.INPUT_COUNT, args)
+            size = Expr(ExprOp.INPUT_SIZE, args)
+            return size * 8 if term._op == ExprOp.BITSIZEOF else size
 
-        return _replace(expr, shortcut)
+        return rewrite(expr, shortcut)
 
     def publish(self, index, attr):
         ref = Ref(index, attr)
@@ -270,7 +235,8 @@ class Assignments:
                     continue
                 # Only an assigned(...) source can request a payload snapshot.
                 expected, = patch.source._args
-                self.actions[order] = self.comparison(patch.target, expected, patch.branch), missing
+                check = self.comparison(patch.target, expected, patch.branch, patch.origin)
+                self.actions[order] = check, missing
                 heappush(self.ready, (order, replace(patch, source=early)))
 
     def resolve(self, current):

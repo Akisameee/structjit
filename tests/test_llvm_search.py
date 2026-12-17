@@ -214,7 +214,7 @@ class LLVMDecoderTests(TestCase):
         class Bad(Struct):
             fields = ['n' / UInt8 | UInt16, 'x' / UInt8 @ this.future, 'future' / UInt8]
 
-        with self.assertRaisesRegex(NotImplementedError, 'future'):
+        with self.assertRaisesRegex(NameError, 'future'):
             self.compile(Bad)
 
     def test_no_python_search(self):

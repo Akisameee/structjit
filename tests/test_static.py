@@ -284,7 +284,7 @@ class StaticTests(TestCase):
                 obj = Mixed(items=[2, 3], n=n)
                 self.assertEqual(decode(encode(obj)).n, n)
 
-    def test_child_summary_invalidation_is_transitive(self):
+    def test_child_summary_is_immutable_across_parents(self):
         class Leaf(Struct):
             fields = ['v' / UInt8]
 
@@ -302,12 +302,13 @@ class StaticTests(TestCase):
         self.assertIs(first, graph(Packet, encoding=True))
         obj = Packet(items=[Child(leaf=Leaf(v=1))] * 2)
         self.assertEqual(bytes(obj), bytes([2, 1, 1]))
-        Leaf.fields = Wide.fields
-        self.assertIsNot(first, graph(Packet, encoding=True))
+        with self.assertRaises(AttributeError):
+            Leaf.fields = Wide.fields
+        self.assertIs(first, graph(Packet, encoding=True))
         for encode, decode in self.codecs(Packet):
-            raw = bytes([4, 0, 1, 0, 1])
+            raw = bytes([2, 1, 1])
             self.assertEqual(encode(obj), raw)
-            self.assertEqual(decode(raw).n, 4)
+            self.assertEqual(decode(raw).n, 2)
 
     def test_deep_summaries_are_iterative(self):
         class Leaf(Struct):
@@ -406,7 +407,8 @@ class StaticTests(TestCase):
 
         for encoding in (False, True):
             self.assertIn('Bytes(2)', str(graph(Frame, encoding=encoding)))
-            self.assertIn('Bytes(this.n)', str(graph(Future, encoding=encoding)))
+            with self.assertRaisesRegex(NameError, 'this.n'):
+                graph(Future, encoding=encoding)
         for encode, decode in self.codecs(Frame):
             with self.assertRaises(DecodeError):
                 decode(b'\x01ab\x03\x04')

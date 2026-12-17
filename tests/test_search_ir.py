@@ -113,9 +113,10 @@ class SearchIRTests(TestCase):
         original = graph(Small)
         self.assertEqual(graph(Wide).name, 'Wide')
         self.assertEqual(Small.decode(b'a').x, 97)
-        Small.fields = Wide.fields
-        self.assertIsNot(graph(Small), original)
-        self.assertEqual(Small.decode(b'ab').x, 0x6162)
+        with self.assertRaises(AttributeError):
+            Small.fields = Wide.fields
+        self.assertIs(graph(Small), original)
+        self.assertEqual(Wide.decode(b'ab').x, 0x6162)
 
     def test_conditional_edges_only_reference_expressions(self):
         from structjit import OPTIONAL, Assert, Expr, Repeat, value
@@ -196,7 +197,7 @@ class SearchIRTests(TestCase):
         with self.assertRaisesRegex(NameError, 'Repeat'):
             Outer.decode(b'aa')
         with TemporaryDirectory() as cache:
-            with self.assertRaisesRegex(NotImplementedError, 'Repeat'):
+            with self.assertRaisesRegex(NameError, 'Repeat'):
                 compile_decoder(Outer, directory=cache)
 
     def test_absent_candidate_skips_postcondition_evaluation(self):

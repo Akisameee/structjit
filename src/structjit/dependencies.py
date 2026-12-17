@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from .expr import Expr
+from .expr import Expr, ExprOp, walk
 
 
 class Attr(Enum):
@@ -23,41 +23,33 @@ class Ref:
 
 
 _PROPERTIES = {
-    'offset': Attr.START,
-    'sizeof': Attr.SIZE,
-    'bitsizeof': Attr.SIZE,
-    'countof': Attr.COUNT,
-    'branchof': Attr.BRANCH,
+    ExprOp.OFFSET: Attr.START,
+    ExprOp.SIZEOF: Attr.SIZE,
+    ExprOp.BITSIZEOF: Attr.SIZE,
+    ExprOp.COUNTOF: Attr.COUNT,
+    ExprOp.BRANCHOF: Attr.BRANCH,
 }
 
 
-def reference(expr, indices=None):
-    """Resolve field properties before or after binding the local names."""
+def reference(expr):
+    """Bound field properties are leaves, including measurements."""
     if not isinstance(expr, Expr):
         return None
     op, args = expr._op, expr._args
-    if op == 'field':
+    if op == ExprOp.FIELD:
         return Ref(args[0], Attr.VALUE)
-    if indices is not None and op == '.' and args[0]._op == 'this':
-        return Ref(indices[args[1]], Attr.VALUE) if args[1] in indices else None
     if op in _PROPERTIES:
-        field = args[0]
-        if field._op == 'field':
-            return Ref(field._args[0], _PROPERTIES[op])
-        if indices is not None and field._args[1] in indices:
-            return Ref(indices[field._args[1]], _PROPERTIES[op])
-    if op in ('input_size', 'input_count', 'input_hint'):
+        return Ref(args[0]._args[0], _PROPERTIES[op])
+    if op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.INPUT_HINT):
         return Ref(args[0], Attr.INPUT)
     return None
 
 
-def reads(expr, indices=None):
-    """Yield direct properties, leaving dynamic context local to the operation."""
-    if not isinstance(expr, Expr):
-        return
-    ref = reference(expr, indices)
-    if ref is not None:
-        yield ref
-    else:
-        for arg in expr._args:
-            yield from reads(arg, indices)
+def references(expr):
+    """Deduplicate dependencies in expression order for stable error paths."""
+    refs = {}
+    for term in walk(expr, stop=lambda item: item._op in _PROPERTIES):
+        ref = reference(term)
+        if ref is not None:
+            refs[ref] = None
+    return tuple(refs)

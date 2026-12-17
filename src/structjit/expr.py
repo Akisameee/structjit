@@ -1,17 +1,70 @@
 """Symbolic expressions. Only a field's own assertion sees its candidate."""
 
 import operator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from enum import StrEnum
+
+
+class ExprOp(StrEnum):
+    THIS = 'this'
+    MEMBER = '.'
+    INDEX = '[]'
+    FIELD = 'field'
+    VALUE = 'value'
+    POS = 'pos'
+    INDEX_VAR = 'i'
+    LITERAL = 'literal'
+    CONTEXT = 'ctx'
+    INPUT = 'input'
+    INPUT_COUNT = 'input_count'
+    INPUT_SIZE = 'input_size'
+    INPUT_HINT = 'input_hint'
+    ASSIGNED = 'assigned'
+    ABSENT = 'absent'
+    BUFFER = 'buffer'
+    OFFSET = 'offset'
+    BYTE_BITS = 'byte_bits'
+    ALIGN_BITS = 'align_bits'
+    MIN_LEN = 'min_len'
+    MAX_LEN = 'max_len'
+    SIZEOF = 'sizeof'
+    BITSIZEOF = 'bitsizeof'
+    COUNTOF = 'countof'
+    BRANCHOF = 'branchof'
+    ADD = '+'
+    SUB = '-'
+    MUL = '*'
+    DIV = '/'
+    FLOOR_DIV = '//'
+    MOD = '%'
+    LSHIFT = '<<'
+    RSHIFT = '>>'
+    BIT_AND = '&'
+    BIT_OR = '|'
+    XOR = '^'
+    INVERT = '~'
+    NEG = 'neg'
+    AND = 'and'
+    OR = 'or'
+    EQ = '=='
+    NE = '!='
+    LT = '<'
+    LE = '<='
+    GT = '>'
+    GE = '>='
+
 
 MISSING = object()
-FIELD_REFS = ('branchof', 'countof', 'sizeof', 'bitsizeof')
+FIELD_REFS = (ExprOp.BRANCHOF, ExprOp.COUNTOF, ExprOp.SIZEOF, ExprOp.BITSIZEOF)
+COMPARISONS = (ExprOp.EQ, ExprOp.NE, ExprOp.LT, ExprOp.LE, ExprOp.GT, ExprOp.GE)
+BOOLEAN_OPS = (*COMPARISONS, ExprOp.AND, ExprOp.OR, ExprOp.MIN_LEN, ExprOp.MAX_LEN, ExprOp.ABSENT)
 _BINARY = {
-    '+': operator.add, '-': operator.sub, '*': operator.mul,
-    '/': operator.truediv, '//': operator.floordiv, '%': operator.mod,
-    '<<': operator.lshift, '>>': operator.rshift,
-    '&': operator.and_, '|': operator.or_, '^': operator.xor,
-    '==': operator.eq, '!=': operator.ne, '<': operator.lt,
-    '<=': operator.le, '>': operator.gt, '>=': operator.ge,
+    ExprOp.ADD: operator.add, ExprOp.SUB: operator.sub, ExprOp.MUL: operator.mul,
+    ExprOp.DIV: operator.truediv, ExprOp.FLOOR_DIV: operator.floordiv, ExprOp.MOD: operator.mod,
+    ExprOp.LSHIFT: operator.lshift, ExprOp.RSHIFT: operator.rshift,
+    ExprOp.BIT_AND: operator.and_, ExprOp.BIT_OR: operator.or_, ExprOp.XOR: operator.xor,
+    ExprOp.EQ: operator.eq, ExprOp.NE: operator.ne, ExprOp.LT: operator.lt,
+    ExprOp.LE: operator.le, ExprOp.GT: operator.gt, ExprOp.GE: operator.ge,
 }
 
 
@@ -23,79 +76,120 @@ def _binary(symbol, reverse=False):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Expr:
-    _op: str
+    _op: ExprOp
     _args: tuple = ()
 
+    def __post_init__(self):
+        if type(self._op) is not ExprOp:
+            object.__setattr__(self, '_op', ExprOp(self._op))
+
     def __getattr__(self, name):
-        if self._op == 'pos' and name == 'bits':
+        if self._op == ExprOp.POS and name == 'bits':
             return self
-        if name.startswith('_'):
+        if name.startswith('__'):
             raise AttributeError(name)
-        return Expr('.', (self, name))
+        return Expr(ExprOp.MEMBER, (self, name))
 
     def __getitem__(self, index):
-        return Expr('[]', (self, index))
+        if self._op == ExprOp.THIS:
+            raise TypeError('use this.name for direct field references')
+        return Expr(ExprOp.INDEX, (self, index))
 
     def __bool__(self):
         raise TypeError('symbolic expressions have no Python truth value, use & or |')
 
     def __invert__(self):
-        return Expr('~', (self,))
+        return Expr(ExprOp.INVERT, (self,))
 
     def __neg__(self):
-        return Expr('neg', (self,))
+        return Expr(ExprOp.NEG, (self,))
 
-    __add__, __radd__ = _binary('+'), _binary('+', True)
-    __sub__, __rsub__ = _binary('-'), _binary('-', True)
-    __mul__, __rmul__ = _binary('*'), _binary('*', True)
-    __truediv__, __rtruediv__ = _binary('/'), _binary('/', True)
-    __floordiv__, __rfloordiv__ = _binary('//'), _binary('//', True)
-    __mod__, __rmod__ = _binary('%'), _binary('%', True)
-    __lshift__, __rlshift__ = _binary('<<'), _binary('<<', True)
-    __rshift__, __rrshift__ = _binary('>>'), _binary('>>', True)
-    __and__, __rand__ = _binary('&'), _binary('&', True)
-    __or__, __ror__ = _binary('|'), _binary('|', True)
-    __xor__, __rxor__ = _binary('^'), _binary('^', True)
-    __eq__, __ne__ = _binary('=='), _binary('!=')
-    __lt__, __le__ = _binary('<'), _binary('<=')
-    __gt__, __ge__ = _binary('>'), _binary('>=')
+    __add__, __radd__ = _binary(ExprOp.ADD), _binary(ExprOp.ADD, True)
+    __sub__, __rsub__ = _binary(ExprOp.SUB), _binary(ExprOp.SUB, True)
+    __mul__, __rmul__ = _binary(ExprOp.MUL), _binary(ExprOp.MUL, True)
+    __truediv__, __rtruediv__ = _binary(ExprOp.DIV), _binary(ExprOp.DIV, True)
+    __floordiv__, __rfloordiv__ = _binary(ExprOp.FLOOR_DIV), _binary(ExprOp.FLOOR_DIV, True)
+    __mod__, __rmod__ = _binary(ExprOp.MOD), _binary(ExprOp.MOD, True)
+    __lshift__, __rlshift__ = _binary(ExprOp.LSHIFT), _binary(ExprOp.LSHIFT, True)
+    __rshift__, __rrshift__ = _binary(ExprOp.RSHIFT), _binary(ExprOp.RSHIFT, True)
+    __and__, __rand__ = _binary(ExprOp.BIT_AND), _binary(ExprOp.BIT_AND, True)
+    __or__, __ror__ = _binary(ExprOp.BIT_OR), _binary(ExprOp.BIT_OR, True)
+    __xor__, __rxor__ = _binary(ExprOp.XOR), _binary(ExprOp.XOR, True)
+    __eq__, __ne__ = _binary(ExprOp.EQ), _binary(ExprOp.NE)
+    __lt__, __le__ = _binary(ExprOp.LT), _binary(ExprOp.LE)
+    __gt__, __ge__ = _binary(ExprOp.GT), _binary(ExprOp.GE)
 
     def __repr__(self):
-        if not self._args or self._op in ('i', 'value'):
+        if not self._args or self._op in (ExprOp.INDEX_VAR, ExprOp.VALUE):
             return self._op
         a = self._args[0]
-        if self._op == 'literal':
+        if self._op == ExprOp.LITERAL:
             return repr(a)
-        if self._op in ('min_len', 'max_len', 'buffer'):
+        if self._op in (ExprOp.MIN_LEN, ExprOp.MAX_LEN, ExprOp.BUFFER):
             return f'{self._op}({a!r}, {self._args[1]!r})'
-        if self._op in ('offset', 'assigned', 'align_bits', 'byte_bits'):
+        if self._op in (
+            *FIELD_REFS, ExprOp.OFFSET, ExprOp.ASSIGNED,
+            ExprOp.ALIGN_BITS, ExprOp.BYTE_BITS, ExprOp.ABSENT,
+        ):
             return f'{self._op}({a!r})'
-        if self._op in FIELD_REFS:
-            return f'{self._op}({a!r})'
-        if self._op in ('input_size', 'input_count', 'input_hint'):
+        if self._op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.INPUT_HINT):
             return f'{self._op}(this.{self._args[1]})'
-        if self._op == 'field':
+        if self._op == ExprOp.FIELD:
             return f'this.{self._args[1]}'
-        if self._op == '.':
+        if self._op == ExprOp.MEMBER:
             return f'{a!r}.{self._args[1]}'
-        if self._op == '[]':
+        if self._op == ExprOp.INDEX:
             return f'{a!r}[{self._args[1]!r}]'
         if len(self._args) == 1:
-            return ('-' if self._op == 'neg' else '~') + repr(a)
+            return ('-' if self._op == ExprOp.NEG else '~') + repr(a)
         return f'({a!r} {self._op} {self._args[1]!r})'
 
 
-this = Expr('this')
-value = Expr('value')
-pos = Expr('pos')
-i = Expr('i')
+def walk(expr, *, stop=None):
+    if isinstance(expr, Expr):
+        yield expr
+        if stop is None or not stop(expr):
+            for arg in expr._args:
+                yield from walk(arg, stop=stop)
+
+
+def rewrite(expr, transform):
+    """Preorder substitution. A replacement owns its subtree."""
+    if not isinstance(expr, Expr):
+        return expr
+    replacement = transform(expr)
+    if replacement is not None:
+        return replacement
+    args = tuple(rewrite(arg, transform) for arg in expr._args)
+    if all(a is b for a, b in zip(args, expr._args)):
+        return expr
+    return Expr(expr._op, args)
+
+
+def structural_key(obj, literal=None):
+    """Share symbolic identity, letting the disk cache encode portable leaves."""
+    if isinstance(obj, Expr):
+        return 'expr', obj._op.value, tuple(structural_key(arg, literal) for arg in obj._args)
+    if type(obj) in (tuple, list):
+        return type(obj).__name__, tuple(structural_key(arg, literal) for arg in obj)
+    if literal is not None:
+        return literal(obj)
+    if not isinstance(obj, type) and is_dataclass(obj):
+        return type(obj), tuple(structural_key(getattr(obj, f.name)) for f in fields(obj))
+    return type(obj), obj
+
+
+this = Expr(ExprOp.THIS)
+value = Expr(ExprOp.VALUE)
+pos = Expr(ExprOp.POS)
+i = Expr(ExprOp.INDEX_VAR)
 
 
 def _field_ref(kind, field):
     if (
         not isinstance(field, Expr)
-        or field._op != '.'
-        or field._args[0]._op != 'this'
+        or field._op != ExprOp.MEMBER
+        or field._args[0]._op != ExprOp.THIS
     ):
         raise TypeError(f'{kind} expects this.field')
     return Expr(kind, (field,))
@@ -103,13 +197,13 @@ def _field_ref(kind, field):
 
 def branchof(field):
     """Zero-based index of the selected direct choice branch, including Empty."""
-    return _field_ref('branchof', field)
+    return _field_ref(ExprOp.BRANCHOF, field)
 
 
 def bitsizeof(field):
     """Bit width of a fixed declaration or the selected field on this path."""
     if isinstance(field, Expr):
-        return _field_ref('bitsizeof', field)
+        return _field_ref(ExprOp.BITSIZEOF, field)
     from .nodes import BytesNode, IntegerNode, PaddingNode
 
     if isinstance(field, IntegerNode | PaddingNode) and type(field.bits) is int:
@@ -122,7 +216,7 @@ def bitsizeof(field):
 def sizeof(field):
     """Whole bytes occupied by a fixed declaration or a field on the selected path."""
     if isinstance(field, Expr):
-        return _field_ref('sizeof', field)
+        return _field_ref(ExprOp.SIZEOF, field)
     length, tail = divmod(bitsizeof(field), 8)
     if tail:
         raise ValueError('sizeof requires whole bytes, use bitsizeof for bit fields')
@@ -131,13 +225,13 @@ def sizeof(field):
 
 def countof(field):
     """Number of elements of a repeated field."""
-    return _field_ref('countof', field)
+    return _field_ref(ExprOp.COUNTOF, field)
 
 
 def conjunction(old, new):
     if old is None:
         return new
-    return Expr('and', (old, new))
+    return Expr(ExprOp.AND, (old, new))
 
 
 def evaluate(expr, context):
@@ -145,58 +239,54 @@ def evaluate(expr, context):
     if not isinstance(expr, Expr):
         return expr
     op, args = expr._op, expr._args
-    if op == 'literal':
+    if op == ExprOp.LITERAL:
         return args[0]
     if op in FIELD_REFS:
         index = args[0]._args[0]
-        if op in ('sizeof', 'bitsizeof'):
-            return context.field_size(index, args[1], bits=op == 'bitsizeof')
+        if op in (ExprOp.SIZEOF, ExprOp.BITSIZEOF):
+            return context.field_size(index, args[1], bits=op == ExprOp.BITSIZEOF)
         record = context.base.records[index]
-        return record.branch if op == 'branchof' else len(record.value)
-    if op == 'field':
+        return record.branch if op == ExprOp.BRANCHOF else len(record.value)
+    if op == ExprOp.FIELD:
         return context.fields[args[1]]
-    if op == 'this':
-        return context.fields
-    if op == 'ctx':
+    if op == ExprOp.ABSENT:
+        return evaluate(args[0], context) is None
+    if op == ExprOp.CONTEXT:
         return context
-    if op == 'value':
-        if not args:
-            raise NameError('value is only available with a current candidate')
+    if op == ExprOp.VALUE:
         return context.value
-    if op == 'i':
-        if not args:
-            raise NameError('i is only available inside a Repeat item')
+    if op == ExprOp.INDEX_VAR:
         return context.index(args[0])
-    if op == 'pos':
+    if op == ExprOp.POS:
         return context.bits
-    if op == 'offset':
+    if op == ExprOp.OFFSET:
         return context.base.records[args[0]._args[0]].start - context.base.start
 
     left = evaluate(args[0], context)
-    if op == '.':
+    if op == ExprOp.MEMBER:
         name = args[1]
         if isinstance(left, dict):
             if name not in left:
                 raise NameError(f'{expr!r} is undefined here')
             return left[name]
         return getattr(left, name)
-    if op == '~':
+    if op == ExprOp.INVERT:
         return not left if isinstance(left, bool) else ~left
-    if op == 'neg':
+    if op == ExprOp.NEG:
         return -left
-    if op == 'and' and not left:
+    if op == ExprOp.AND and not left:
         return False
-    if op == 'or' and left:
+    if op == ExprOp.OR and left:
         return True
     right = evaluate(args[1], context)
-    if op in ('and', 'or'):
+    if op in (ExprOp.AND, ExprOp.OR):
         return bool(right)
-    if op in ('min_len', 'max_len'):
+    if op in (ExprOp.MIN_LEN, ExprOp.MAX_LEN):
         if type(right) is not int:
             raise TypeError(f'{args[1]!r} must yield an integer')
         if right < 0:
             return False
-        return left >= right * 8 if op == 'min_len' else left <= right * 8
-    if op == '[]':
+        return left >= right * 8 if op == ExprOp.MIN_LEN else left <= right * 8
+    if op == ExprOp.INDEX:
         return left[right]
     return _BINARY[op](left, right)

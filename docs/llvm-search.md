@@ -88,6 +88,8 @@ O3 将 128 个 UInt16 的编码从 3.90 µs 降到 2.97 µs。需要反复回溯
 
 例如两个字段都使用 `UInt8(default=7)`，编码器会为它们分配两个独立的槽。下次启动时把第二个默认值改成 8，编码器仍能复用目标代码，并从当前声明取到 7 和 8。去掉默认值会改变编码器的取值逻辑。将 `UInt8 == 7` 改为 `UInt8 == 8` 则会改变条件表达式，两个方向都需要重新编译。
 
+缓存 ABI 已升至 10。表达式按统一的结构键序列化，指纹覆盖候选的标量属性和操作、边上的声明位置。原生子调用将表达式错误码一路传回入口，入口按错误码抛出对应类型的异常。缓存中的消息引用保存原始声明位置，即使检查被延迟到其他字段之后，命中缓存时仍可定位。
+
 默认值的种类参与指纹。给同一位置更换工厂时可以复用代码，更换后的工厂由当前进程绑定。在编码映射或条件分支时，只有缺少输入并且需要该默认值才调用工厂。没有工厂的结构不创建这份临时字典。
 
 命中时仍然要构建搜索图、计算指纹、重建引用元组并用 MCJIT 链接当前解释器的 CPython 符号。此时跳过编解码器 LLVM IR 的生成、解析、验证和目标代码生成。访问 `native.ir` 时才解压诊断文本。解码仍然只在完整匹配成功后构造结果对象。
@@ -140,10 +142,11 @@ assert encode(SizedPair(items=[Child(n=1), Child(n=2)])) == bytes.fromhex('01 00
 |---|---|
 | [ir.py](../src/structjit/ir.py) | 定义搜索图、基础格式和结果表 |
 | [dependencies.py](../src/structjit/dependencies.py) | 提取绑定表达式引用的字段属性，供回填调度与约束分析共用 |
-| [static.py](../src/structjit/static.py) | 构图前推导长度和次数，化简赋值 |
+| [analysis.py](../src/structjit/analysis.py) | 构图前绑定字段和作用域，推导长度和次数，化简赋值 |
 | [assignment.py](../src/structjit/assignment.py) | 绑定字段引用、安排输入取值、延迟赋值与检查 |
 | [lower.py](../src/structjit/lower.py) | 把声明转换为搜索图，绑定表达式和进程内引用 |
-| [optimizer/](../src/structjit/optimizer/) | 区间传播、推导必要条件和改写图 |
+| [constraints.py](../src/structjit/constraints.py) | 从共享声明约束按需推导成功路径的取值范围 |
+| [optimizer/](../src/structjit/optimizer/) | 利用已求解的区间和可用操作数改写图 |
 | [compiler.py](../src/structjit/llvm/compiler.py) | 声明各个结构的函数，生成编解码入口 |
 | [emitter.py](../src/structjit/llvm/emitter.py) | 定义 LLVM 类型、CPython 调用约定和共享缓冲区 |
 | [scan.py](../src/structjit/llvm/scan.py) | 将操作、条件边和恢复入口翻译为 LLVM 指令 |

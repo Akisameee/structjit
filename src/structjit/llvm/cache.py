@@ -9,14 +9,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ..errors import DecodeError, EncodeError
-from ..expr import MISSING, Expr
+from ..expr import MISSING, structural_key
 from ..fields import Struct
 from ..ir import OpType
 from ..lower import bind_graph
 from ..optimizer import optimize_plans
 
 # Bump for incompatible code generation, reference recipes, or record layouts.
-ABI = 9
+ABI = 10
 _HEADER = struct.Struct('>II')
 _FIXED = {
     'missing': MISSING,
@@ -64,7 +64,7 @@ class Layout:
             self.plans[cls] = bound.graph
             pending.extend(reversed(bound.children))
         if optimize:
-            self.plans = optimize_plans(self.plans, self.bindings)
+            self.plans = optimize_plans(self.plans)
         self.classes = tuple(self.plans)
         self.signature = tuple(self._plan(cls) for cls in self.classes)
 
@@ -72,12 +72,12 @@ class Layout:
         return self.bindings[cls].children[target]
 
     def _expr(self, value):
-        if isinstance(value, Expr):
-            return 'expr', value._op, tuple(map(self._expr, value._args))
+        return structural_key(value, self._literal)
+
+    @staticmethod
+    def _literal(value):
         if type(value) is bytes:
             return 'bytes', value.hex()
-        if type(value) is list:
-            return 'list', tuple(map(self._expr, value))
         if value is None or type(value) in (str, int, bool):
             return value
         if isinstance(value, int):
@@ -89,8 +89,8 @@ class Layout:
         plan = self.plans[cls]
         children = tuple(self.ids[child] for child in self.bindings[cls].children)
         results = tuple(
-            (result.type.name, result.parts, result.target, result.scalar)
-            for result in plan.results
+            (result.type.name, result.parts, result.target, shape.scalar)
+            for result, shape in zip(plan.results, plan.shapes, strict=True)
         )
         blocks = []
         for block in plan.blocks:
@@ -105,9 +105,9 @@ class Layout:
                 wire = op.wire
                 if wire is not None:
                     wire = (wire.type.name, wire.bits, wire.signed, wire.endian, wire.checked)
-                ops.append((op.type.name, location, args, wire))
+                ops.append((op.type.name, location, args, wire, op.origin))
             edges = tuple(
-                (edge.target, self._expr(edge.guard), edge.commit)
+                (edge.target, self._expr(edge.guard), edge.commit, edge.origin)
                 for edge in block.edges
             )
             blocks.append((ops, edges))

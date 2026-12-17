@@ -2,24 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from .expr import MISSING, Expr, conjunction, value
+from .expr import MISSING, Expr, ExprOp, conjunction, structural_key, value
 
 if TYPE_CHECKING:
     from .fields import Field
-
-
-def _key(obj):
-    """Avoid evaluating symbolic equality in Python collections."""
-    if isinstance(obj, Expr):
-        return Expr, obj._op, _key(obj._args)
-    if isinstance(obj, (list, tuple)):
-        return type(obj), tuple(map(_key, obj))
-    if isinstance(obj, (ComparisonMixin, Assert, Repeat)):
-        return type(obj), tuple(_key(getattr(obj, f.name)) for f in fields(obj))
-    return type(obj), obj
 
 
 def size(n, minimum=0):
@@ -66,10 +55,10 @@ class Assert:
     kind: str = 'match'
 
     def __eq__(self, other):
-        return isinstance(other, Assert) and _key(self) == _key(other)
+        return isinstance(other, Assert) and structural_key(self) == structural_key(other)
 
     def __hash__(self):
-        return hash(_key(self))
+        return hash(structural_key(self))
 
 
 def bounds(min_len, max_len):
@@ -80,7 +69,10 @@ def bounds(min_len, max_len):
     )
 
 
-_COMPARISONS = {'eq': '==', 'ne': '!=', 'lt': '<', 'le': '<=', 'gt': '>', 'ge': '>='}
+_COMPARISONS = {
+    'eq': ExprOp.EQ, 'ne': ExprOp.NE, 'lt': ExprOp.LT,
+    'le': ExprOp.LE, 'gt': ExprOp.GT, 'ge': ExprOp.GE,
+}
 
 
 class ComparisonMixin:
@@ -93,16 +85,16 @@ class ComparisonMixin:
         raise TypeError('use separate field constraints instead of chained comparisons')
 
     def __hash__(self):
-        return hash(_key(self))
+        return hash(structural_key(self))
 
     def __eq__(self, other):
         if isinstance(other, (ComparisonMixin, Node)):
-            return _key(self) == _key(other)
+            return structural_key(self) == structural_key(other)
         return self._compare('eq', other)
 
     def __ne__(self, other):
         if isinstance(other, (ComparisonMixin, Node)):
-            return _key(self) != _key(other)
+            return structural_key(self) != structural_key(other)
         return self._compare('ne', other)
 
     def __lt__(self, other):
@@ -358,6 +350,16 @@ class RepeatNode(_ValueNode):
 
 class StructNode(Node, type):
     """The structure class itself participates in node expressions."""
+
+    def __setattr__(cls, name, value):
+        if name in ('fields', 'min_len', 'max_len') and '_bounds' in vars(cls):
+            raise AttributeError(f'{cls.__name__}.{name} is frozen, declare a subclass')
+        super().__setattr__(name, value)
+
+    def __delattr__(cls, name):
+        if name in ('fields', 'min_len', 'max_len'):
+            raise AttributeError(f'{cls.__name__}.{name} is frozen, declare a subclass')
+        super().__delattr__(name)
 
     def constrain(cls, *, when=None, **options):
         node = StructRefNode(cls)(**options) if options else cls

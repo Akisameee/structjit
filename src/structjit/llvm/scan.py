@@ -2,7 +2,7 @@
 
 from llvmlite import ir
 
-from ..expr import FIELD_REFS, Expr
+from ..expr import COMPARISONS, FIELD_REFS, Expr, ExprOp
 from ..ir import OpType, ResultType, Role, WireType
 from .emitter import (
     BITS,
@@ -62,6 +62,7 @@ class ScanEmitter(Emitter):
             self.pending_end = None
             self.last_value = None
             for op in block.ops:
+                self.origin = op.origin
                 self.operation(op)
             if not b.block.is_terminated:
                 self.edges(block.edges, blocks)
@@ -83,6 +84,15 @@ class ScanEmitter(Emitter):
             dispatch.add_case(I64(i), target)
         b.position_at_end(self.error)
         b.ret(I32(-1))
+
+    def execution_error(self, exc, message):
+        # The failure code crosses child calls unchanged. Only the entry point
+        # constructs the Python exception, so successful searches pay no cost.
+        if self.origin:
+            message = f'{message} at {self.origin}'
+        failures = self.compiler.failures
+        code = failures.setdefault((exc, message), -2 - len(failures))
+        self.b.ret(I32(code))
 
     def require(self, condition):
         ok = self.block('ok')
@@ -113,6 +123,7 @@ class ScanEmitter(Emitter):
             following = self.fail if last else self.block('next_edge')
             if edge.guard is not None:
                 take = self.block('take')
+                self.origin = edge.origin
                 condition = self.expr(edge.guard, missing='false')
                 b.cbranch(self.truth(condition), take, following)
                 b.position_at_end(take)
@@ -236,7 +247,7 @@ class ScanEmitter(Emitter):
             return self.b.select(absent, I64(0), number)
         if missing == 'error':
             with self.b.if_then(absent, likely=False):
-                self.b.ret(I32(-2))
+                self.execution_error(TypeError, 'missing value in numeric expression')
         return number
 
     def context(self, name):
@@ -308,9 +319,9 @@ class ScanEmitter(Emitter):
         op, args = expr._op, expr._args
         if op in FIELD_REFS:
             cell = self.read(self.base, HEADER + args[0]._args[0])
-            if op == 'branchof':
+            if op == ExprOp.BRANCHOF:
                 return self.read(cell, TAG)
-            if op == 'countof':
+            if op == ExprOp.COUNTOF:
                 return self.read(cell, VALUE)
             if args[1] is None:
                 end = self.get(POS)
@@ -318,15 +329,15 @@ class ScanEmitter(Emitter):
                 following = self.read(self.base, HEADER + args[1])
                 end = self.read(following, START)
             bits = b.sub(end, self.read(cell, START))
-            if op == 'bitsizeof':
+            if op == ExprOp.BITSIZEOF:
                 return bits
             self.require(b.icmp_unsigned('==', b.and_(bits, I64(7)), I64(0)))
             return b.lshr(bits, I64(3))
-        if op in ('input_size', 'input_count') and self.compiler.encoding:
+        if op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT) and self.compiler.encoding:
             return self.input_length(op, args[0])
-        if op == 'literal':
+        if op == ExprOp.LITERAL:
             return self.expr(args[0], missing)
-        if op == 'i':
+        if op == ExprOp.INDEX_VAR:
             if not args:
                 raise NotImplementedError('i is only available inside a Repeat item')
             item = self.get(CUR)
@@ -334,65 +345,71 @@ class ScanEmitter(Emitter):
                 item = self.read(item, PARENT)
             # The prefix count immediately before this item survives every retry.
             return self.read(item, -1)
-        if op == 'value':
-            if not args or args[0] < 0 or not self.plan.results[args[0]].scalar:
+        if op == ExprOp.VALUE:
+            if not args or args[0] < 0 or not self.plan.shapes[args[0]].scalar:
                 raise NotImplementedError('value requires a scalar candidate')
-            return self.read(self.get(CUR), VALUE)
-        if op == 'field':
+            return self.scalar(self.read(self.get(CUR), VALUE), missing)
+        if op == ExprOp.ABSENT:
+            if args[0]._op == ExprOp.VALUE:
+                return self.context('absent')
+            slot = self.read(self.base, HEADER + args[0]._args[0])
+            absent = b.icmp_signed('==', self.read(slot, VALUE), I64(-1))
+            return b.zext(absent, I64)
+        if op == ExprOp.FIELD:
             index, _ = args
-            if not self.plan.results[self.plan.fields[index].id].scalar:
+            if not self.plan.shapes[self.plan.fields[index].id].scalar:
                 raise NotImplementedError(f'noninteger reference {expr!r}')
             slot = self.read(self.base, HEADER + index)
             return self.scalar(self.read(slot, VALUE), missing)
-        if op == 'pos':
+        if op == ExprOp.POS:
             return b.sub(self.get(POS), self.read(self.base, START))
-        if op == 'offset':
+        if op == ExprOp.OFFSET:
             cell = self.read(self.base, HEADER + args[0]._args[0])
             return b.sub(self.read(cell, START), self.read(self.base, START))
-        if op == '.':
+        if op == ExprOp.MEMBER:
             root, name = args
-            if root._op == 'ctx':
+            if root._op == ExprOp.CONTEXT:
                 return self.context(name)
             raise NotImplementedError(f'unknown or forward reference {expr!r}')
-        if op in ('min_len', 'max_len'):
+        if op in (ExprOp.MIN_LEN, ExprOp.MAX_LEN):
             # Bounds are byte counts. A wide product keeps partial bits and
             # prevents large yet valid bounds from wrapping at 64 bits.
             wide = ir.IntType(128)
             bits = b.zext(self.expr(args[0]), wide)
             limit = b.mul(b.zext(self.expr(args[1]), wide), wide(8))
-            comparison = '>=' if op == 'min_len' else '<='
+            comparison = '>=' if op == ExprOp.MIN_LEN else '<='
             return b.zext(b.icmp_unsigned(comparison, bits, limit), I64)
         if len(args) != 2:
             raise NotImplementedError(f'unsupported LLVM expression: {expr!r}')
         ref = args[0]
         candidate = None
-        if isinstance(ref, Expr) and ref._op == 'value' and ref._args and ref._args[0] >= 0:
+        if isinstance(ref, Expr) and ref._op == ExprOp.VALUE and ref._args and ref._args[0] >= 0:
             candidate = self.plan.results[ref._args[0]]
         if (
             candidate is not None and candidate.type is ResultType.BYTES
-            and op in ('==', '!=') and type(args[1]) is bytes
+            and op in (ExprOp.EQ, ExprOp.NE) and type(args[1]) is bytes
         ):
             equal = self.bytes_equal(args[1])
-            return b.zext(equal if op == '==' else b.not_(equal), I64)
+            return b.zext(equal if op == ExprOp.EQ else b.not_(equal), I64)
         if candidate is not None and candidate.type is ResultType.LIST:
             cell = self.get(CUR)
             count = self.read(cell, VALUE)
-            if op in ('==', '!=') and isinstance(args[1], list) and not args[1]:
+            if op in (ExprOp.EQ, ExprOp.NE) and isinstance(args[1], list) and not args[1]:
                 return b.zext(b.icmp_unsigned(op, count, I64(0)), I64)
             if (
-                op == '[]'
+                op == ExprOp.INDEX
                 and type(args[1]) is int
                 and args[1] == 0
-                and self.plan.results[candidate.parts[0]].scalar
+                and self.plan.shapes[candidate.parts[0]].scalar
             ):
                 with b.if_then(b.icmp_unsigned('==', count, I64(0)), likely=False):
-                    b.ret(I32(-3))
+                    self.execution_error(IndexError, 'list index out of range')
                 return self.scalar(self.read(cell, FIRST_ITEM + VALUE), missing)
-        if op in ('and', 'or'):
+        if op in (ExprOp.AND, ExprOp.OR):
             left = self.expr(args[0], 'false')
             before = b.block
             rhs, join = self.block('rhs'), self.block(op + '_end')
-            yes, no = (rhs, join) if op == 'and' else (join, rhs)
+            yes, no = (rhs, join) if op == ExprOp.AND else (join, rhs)
             b.cbranch(self.truth(left), yes, no)
             b.position_at_end(rhs)
             second = b.zext(self.truth(self.expr(args[1], 'false')), I64)
@@ -400,36 +417,36 @@ class ScanEmitter(Emitter):
             b.branch(join)
             b.position_at_end(join)
             result = b.phi(I64)
-            result.add_incoming(I64(int(op == 'or')), before)
+            result.add_incoming(I64(int(op == ExprOp.OR)), before)
             result.add_incoming(second, after)
             return result
-        mode = 'keep' if op in ('==', '!=') else 'error'
+        mode = 'keep' if op in (ExprOp.EQ, ExprOp.NE) else 'error'
         left = self.expr(args[0], mode)
         right = self.expr(args[1], mode)
-        if op in ('==', '!=', '<', '<=', '>', '>='):
+        if op in COMPARISONS:
             return b.zext(b.icmp_unsigned(op, left, right), I64)
-        if op in ('&', '|', '^'):
+        if op in (ExprOp.BIT_AND, ExprOp.BIT_OR, ExprOp.XOR):
             return {'&': b.and_, '|': b.or_, '^': b.xor}[op](left, right)
-        if op in ('<<', '>>') and type(args[1]) is int and 0 <= args[1] < 63:
-            if op == '>>':
+        if op in (ExprOp.LSHIFT, ExprOp.RSHIFT) and type(args[1]) is int and 0 <= args[1] < 63:
+            if op == ExprOp.RSHIFT:
                 return b.lshr(left, right)
             limit = I64(1 << (63 - args[1]))
             with b.if_then(b.icmp_unsigned('>=', left, limit), likely=False):
-                b.ret(I32(-4))
+                self.execution_error(OverflowError, 'expression exceeds the LLVM integer range')
             return b.shl(left, right)
-        if op in ('+', '*'):
-            result = (b.sadd_with_overflow if op == '+' else b.smul_with_overflow)(left, right)
+        if op in (ExprOp.ADD, ExprOp.MUL):
+            result = (b.sadd_with_overflow if op == ExprOp.ADD else b.smul_with_overflow)(left, right)
             with b.if_then(b.extract_value(result, 1), likely=False):
-                b.ret(I32(-4))
+                self.execution_error(OverflowError, 'expression exceeds the LLVM integer range')
             return b.extract_value(result, 0)
-        if op in ('%', '//') and type(args[1]) is int and args[1] > 0:
-            return (b.urem if op == '%' else b.udiv)(left, right)
+        if op in (ExprOp.MOD, ExprOp.FLOOR_DIV) and type(args[1]) is int and args[1] > 0:
+            return (b.urem if op == ExprOp.MOD else b.udiv)(left, right)
         raise NotImplementedError(f'unsupported LLVM expression: {expr!r}')
 
     def width(self, wire, inputs):
         b = self.b
         if wire.type is WireType.ALIGN:
-            if type(inputs[0]) is not int or inputs[0] > 1 << 56:
+            if type(inputs[0]) is not int or not 1 <= inputs[0] <= 1 << 56:
                 raise NotImplementedError('LLVM Align requires a constant unit')
             unit = I64(inputs[0] * 8)
             relative = b.sub(self.get(POS), self.read(self.base, START))
@@ -485,7 +502,7 @@ class ScanEmitter(Emitter):
         b = self.b
         offset, extent = expr._args
         wire = op.wire
-        if offset._op == 'pos':
+        if offset._op == ExprOp.POS:
             start = self.get(POS)
         else:
             start = b.add(self.read(self.base, START), self.expr(offset))
@@ -498,7 +515,7 @@ class ScanEmitter(Emitter):
         else:
             inputs = extent._args if wire.type is WireType.ALIGN else (extent,)
             width = self.width(wire, inputs)
-        if offset._op == 'pos':
+        if offset._op == ExprOp.POS:
             end = self.ensure_span(start, width, wire)
             self.pending_end = op.site.id, end
         else:
@@ -507,18 +524,18 @@ class ScanEmitter(Emitter):
             self.require(b.icmp_unsigned('<=', end, self.get(POS)))
         if wire.type is WireType.BYTES:
             with b.if_then(self.truth(b.and_(start, I64(7))), likely=False):
-                b.ret(I32(-5))
+                self.execution_error(NotImplementedError, 'LLVM Bytes requires byte alignment')
         return start, end
 
     def assign(self, op):
         _, source = op.inputs
-        if source._op == 'buffer':
+        if source._op == ExprOp.BUFFER:
             start, end = self.span(op, source)
             if op.wire.type is WireType.BYTES:
                 number = self.b.lshr(self.b.sub(end, start), I64(3))
             else:
                 number = self.byte_order(op.wire, self.bits(start, end))
-        elif source._op == 'literal' and source._args[0] is None:
+        elif source._op == ExprOp.LITERAL and source._args[0] is None:
             number = I64(-1)
         else:
             number = self.expr(source)

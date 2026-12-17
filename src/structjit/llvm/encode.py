@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 
-from ..expr import MISSING, Expr
+from ..expr import MISSING, Expr, ExprOp
 from ..ir import DefaultType, Role, WireType
 from .emitter import (
     BUFFER,
@@ -178,7 +178,7 @@ class EncodeEmitter(ScanEmitter):
     def input_length(self, op, index):
         site = self.plan.fields[index]
         source = self.input_value(site, self.field_input(site))
-        if op == 'input_count':
+        if op == ExprOp.INPUT_COUNT:
             return self.call('PyTuple_Size', self.sequence(source))
         self.require(self.instance(source, bytes))
         size = self.call('PyBytes_Size', source)
@@ -195,7 +195,7 @@ class EncodeEmitter(ScanEmitter):
         return length
 
     def expr(self, expr, missing='error'):
-        if not isinstance(expr, Expr) or expr._op != 'input_hint':
+        if not isinstance(expr, Expr) or expr._op != ExprOp.INPUT_HINT:
             return super().expr(expr, missing)
         b = self.b
         cell = self.read(self.base, HEADER + expr._args[0])
@@ -219,7 +219,7 @@ class EncodeEmitter(ScanEmitter):
         b = self.b
         end = b.add(pos, width)
         with b.if_then(b.icmp_unsigned('>=', end, I64(1 << 63)), likely=False):
-            b.ret(I32(-4))
+            self.execution_error(OverflowError, 'expression exceeds the LLVM integer range')
         needed = b.lshr(b.add(end, I64(63)), I64(6))
         used = self.get(OUTPUT, USED)
         with b.if_then(b.icmp_unsigned('>', needed, used)):
@@ -279,7 +279,9 @@ class EncodeEmitter(ScanEmitter):
 
     def assigned(self, cell, wire, expr):
         b = self.b
-        number = self.expr(expr)
+        # A bare absent result does not fit the destination. Arithmetic inside
+        # the expression still demands numeric operands and raises on absence.
+        number = self.expr(expr, missing='keep')
         self.require(b.icmp_unsigned('<', number, I64(1 << wire.bits)))
         source = self.get_input(cell)
         with b.if_then(b.icmp_unsigned('!=', source, self.ref(MISSING))):
@@ -291,7 +293,11 @@ class EncodeEmitter(ScanEmitter):
         site, wire = op.site, op.wire
         target, source = op.inputs
         # The preceding SET usually produced this exact slot in the same block.
-        if target._op == 'buffer' and self.last_value is not None and source is self.last_value[0]:
+        if (
+            target._op == ExprOp.BUFFER
+            and self.last_value is not None
+            and source is self.last_value[0]
+        ):
             _, cell, number = self.last_value
             self.last_value = None
             self.store_buffer(op, cell, number)
@@ -300,13 +306,13 @@ class EncodeEmitter(ScanEmitter):
             cell = self.read(self.base, HEADER + site.index)
         else:
             cell = self.get(CUR)
-        if target._op == 'buffer':
-            number = self.read(cell, VALUE) if source._op == 'value' else self.expr(source)
+        if target._op == ExprOp.BUFFER:
+            number = self.read(cell, VALUE) if source._op == ExprOp.VALUE else self.expr(source)
             self.store_buffer(op, cell, number)
             return
-        if source._op == 'assigned':
+        if source._op == ExprOp.ASSIGNED:
             number = self.assigned(cell, wire, source._args[0])
-        elif source._op == 'input':
+        elif source._op == ExprOp.INPUT:
             number = self.unpack_input(cell, wire)
         else:
             number = self.expr(source)

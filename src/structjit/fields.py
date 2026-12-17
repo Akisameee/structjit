@@ -4,7 +4,7 @@ import operator
 from dataclasses import dataclass, replace
 from functools import partial
 
-from .expr import MISSING
+from .expr import MISSING, Expr
 from .nodes import (
     AlignNode,
     Assert,
@@ -89,8 +89,10 @@ def as_field(item):
     raise TypeError(f'expected a Node, Field or Struct, got {item!r}')
 
 
-def _bind(node):
+def _bind(node, named):
     """Give each complete anonymous + layout one result type."""
+    if named and isinstance(node, (PaddingNode, AlignNode)):
+        raise ValueError('cursor operations cannot produce field or item values')
     if isinstance(node, InlineNode):
         cls = type('Inline', (Struct,), {'fields': node.fields})
         if node.assertions or node.has_default:
@@ -101,12 +103,12 @@ def _bind(node):
         return cls
     if isinstance(node, ChoiceNode):
         branches = tuple(
-            (guard, _bind(child))
+            (guard, _bind(child, named))
             for guard, child in node.branches
         )
         return replace(node, branches=branches)
     if isinstance(node, RepeatNode):
-        return replace(node, node=_bind(node.node))
+        return replace(node, node=_bind(node.node, True))
     return node
 
 
@@ -122,7 +124,7 @@ class Struct(metaclass=StructNode):
     _bounds = ()
     _reserved_names = frozenset()
     _encoder = _decoder = None
-    _encode_graph = _decode_graph = None
+    _encode_graph = _decode_graph = _analysis = None
 
     def __init_subclass__(cls):
         super().__init_subclass__()
@@ -135,6 +137,7 @@ class Struct(metaclass=StructNode):
             for base in cls.__mro__
             for name in vars(base)
         )
+        reserved = cls._reserved_names.union(vars(Expr))
         for item in cls.fields:
             if isinstance(item, Assert):
                 fields.append(item)
@@ -146,15 +149,16 @@ class Struct(metaclass=StructNode):
                     raise ValueError('cursor operations cannot have names')
             elif not isinstance(name, str) or not name.isidentifier() or name in names:
                 raise ValueError(f'{cls.__name__}: invalid or duplicate name {name!r}')
-            elif name in cls._reserved_names:
+            elif name in reserved:
                 raise ValueError(f'{cls.__name__}: field {name!r} conflicts with a class attribute')
             else:
                 names.add(name)
-            fields.append(Field(name, _bind(field.node)))
+            fields.append(Field(name, _bind(field.node, name is not None)))
         cls.fields = tuple(fields)
         cls._bounds = bounds(cls.min_len, cls.max_len)
         # Never inherit a parent's compiled layout, even if it is decorated later.
         cls._encoder = cls._decoder = None
+        cls._encode_graph = cls._decode_graph = cls._analysis = None
 
     def __init__(self, /, **kwargs):
         cls = type(self)

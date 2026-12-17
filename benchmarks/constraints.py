@@ -32,6 +32,15 @@ class AssignedMixed(Struct):
     ]
 
 
+class BoundedMixed(Struct):
+    min_len = 26
+    fields = [
+        'n' / UInt8 << sizeof(this.items),
+        'items' / (UInt8 | UInt16) * 12,
+        'end' / UInt8 << 255,
+    ]
+
+
 class Late(Struct):
     fields = ['n' / UInt8, 'items' / UInt8 * 200, Assert(this.n <= 16)]
 
@@ -75,6 +84,7 @@ def main():
     workloads = [
         *cases(),
         (AssignedMixed, 'all long + sizeof', bytes([24]) + bytes(24) + b'\xff'),
+        (BoundedMixed, 'bounded', bytes([24]) + bytes(24) + b'\xff'),
     ]
     with TemporaryDirectory() as tmp:
         for cls, label, data in workloads:
@@ -88,11 +98,12 @@ def main():
                 assert all(fn(expected) == bytes(expected) for fn in encoders)
                 times = [measure(lambda: fn(expected)) for fn in encoders]
                 report(label, 'encode', *times)
-                if cls is AssignedMixed:
+                if cls in (AssignedMixed, BoundedMixed):
                     implicit = cls(items=expected.items)
                     assert all(fn(implicit) == bytes(implicit) for fn in encoders)
                     times = [measure(lambda: fn(implicit)) for fn in encoders]
-                    report('sizeof, no n', 'encode', *times)
+                    name = 'bounded, no n' if cls is BoundedMixed else 'sizeof, no n'
+                    report(name, 'encode', *times)
 
 
 def report(label, mode, raw, opt):

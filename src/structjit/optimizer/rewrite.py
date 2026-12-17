@@ -2,105 +2,31 @@
 
 from collections import defaultdict
 from dataclasses import replace
-from graphlib import CycleError, TopologicalSorter
-from math import gcd, inf
+from math import gcd
 
-from ..dependencies import Attr, Ref, reference
-from ..expr import Expr
-from ..ir import Block, Edge, Graph, ResultType, Role, WireType
-from .analysis import Index, Relations, unsigned_range
-from .domain import Interval
+from ..dependencies import Attr, Ref
+from ..domain import LIMIT, measure
+from ..expr import Expr, ExprOp, conjunction, rewrite, structural_key
+from ..ir import Block, Edge, Graph, Role, WireType
+from .analysis import Index, analyze
 
-_CTX = Expr('ctx')
-_LIMIT = 1 << 63
+_CTX = Expr(ExprOp.CONTEXT)
 
 
 def _fold(expr, known):
-    """Only substitute values already checked by a successful field exit."""
-    if not isinstance(expr, Expr):
-        return expr
-    op, args = expr._op, expr._args
-    if op == 'field':
-        return known.get(args[0], expr)
-    if op in ('buffer', 'byte_bits'):
-        folded = tuple(_fold(arg, known) for arg in args)
-        if any(a is not b for a, b in zip(args, folded, strict=True)):
-            return Expr(op, folded)
-        return expr
-    if op not in ('+', '*', '%', '//'):
-        return expr
-    a, b = (_fold(arg, known) for arg in args)
-    if type(a) is int and type(b) is int and 0 <= a < _LIMIT and 0 <= b < _LIMIT:
-        if op == '+':
-            result = a + b
-        elif op == '*':
-            result = a * b
-        elif b:
-            result = a % b if op == '%' else a // b
-        else:
-            return expr
-        if result < _LIMIT:
-            return result
-    return expr
+    """The solver's future constraints must never become replacement values."""
+    def fold(term):
+        if term._op in (ExprOp.BUFFER, ExprOp.BYTE_BITS):
+            return None
+        exact = measure(term, known).literal
+        return exact if exact is not None and exact < LIMIT else term
 
-
-def _constants(index):
-    known = {}
-    for site, guard in index.guards:
-        if guard._op != '==' or unsigned_range(index.ops.get(site)) is None:
-            continue
-        left, right = guard._args
-        if (
-            index.ops[site].site.role is Role.FIELD
-            and isinstance(left, Expr)
-            and left._op == 'value'
-            and left._args == (site,)
-            and type(right) is int
-        ):
-            known[index.ops[site].site.index] = right
-    return known
+    return rewrite(expr, fold)
 
 
 def _bound(expr, domains):
-    """Upper bound on total unsigned expressions. None excludes unsafe speculation."""
-    if type(expr) in (int, bool):
-        return int(expr) if 0 <= expr < _LIMIT else None
-    if not isinstance(expr, Expr):
-        return None
-    op, args = expr._op, expr._args
-    ref = reference(expr)
-    if ref is not None:
-        upper = domains.get(ref)
-        if op == 'sizeof':
-            return upper // 8 if upper is not None and ('aligned', ref.index) in domains else None
-        return upper
-    if op == 'literal':
-        return _bound(args[0], domains)
-    if op == 'value' and args:
-        return domains.get(('value', args[0]))
-    if op == '.' and args[0]._op == 'ctx':
-        return _LIMIT - 1
-    if len(args) != 2:
-        return None
-    a, b = (_bound(arg, domains) for arg in args)
-    if a is None or b is None:
-        return None
-    if op in ('==', '!=', '<', '<=', '>', '>=', 'and', 'or', 'min_len', 'max_len'):
-        return 1
-    if op == '&':
-        return min(a, b)
-    if op in ('|', '^'):
-        return (1 << max(a, b).bit_length()) - 1
-    if op in ('+', '*'):
-        upper = a + b if op == '+' else a * b
-        return upper if upper < _LIMIT else None
-    if op in ('//', '%') and type(args[1]) is int and b > 0:
-        return a // b if op == '//' else b - 1
-    return None
-
-
-def _conjoin(a, b):
-    return b if a is None else Expr('and', (a, b))
+    upper = measure(expr, domains).bounds.hi
+    return upper if upper < LIMIT else None
 
 
 def _apply(plan, inputs, guards, heads):
@@ -118,7 +44,7 @@ def _apply(plan, inputs, guards, heads):
             if guard is not None:
                 if offset + 1 == len(block.ops) and len(block.edges) == 1:
                     edge = block.edges[0]
-                    test = guard if edge.guard is None else _conjoin(guard, edge.guard)
+                    test = guard if edge.guard is None else conjunction(guard, edge.guard)
                     block = replace(block, edges=(replace(edge, guard=test),))
                 else:
                     after = len(blocks)
@@ -134,22 +60,15 @@ def _apply(plan, inputs, guards, heads):
     return replace(plan, blocks=tuple(blocks))
 
 
-def _key(expr):
-    # Expr.__eq__ builds a predicate, so compare syntax only on proven pure operands.
-    if isinstance(expr, Expr):
-        return expr._op, tuple(map(_key, expr._args))
-    return type(expr), expr
-
-
 def _counts(width, limits, bounds, inferred):
     """Invert lower/upper length bounds with ceil/floor integer division."""
     low, high = bounds
     check = None
-    maxima = {_key(length) for kind, length in limits if kind == 'max_len'}
+    maxima = {structural_key(length) for kind, length in limits if kind == 'max_len'}
     for kind, length in limits:
         minimum = kind == 'min_len'
         bits = width.hi if minimum else width.lo
-        if not 0 < bits < _LIMIT // 16:
+        if not 0 < bits < LIMIT // 16:
             continue
         factor = gcd(bits, 8)
         divisor = bits // factor
@@ -157,8 +76,12 @@ def _counts(width, limits, bounds, inferred):
         if minimum and type(low) is int and low == 0:
             if divisor == 1:
                 low = total
-            elif width.exact is not None and _key(length) in maxima and isinstance(total, Expr):
-                check = _conjoin(check, total % divisor == 0)
+            elif (
+                width.exact is not None
+                and structural_key(length) in maxima
+                and isinstance(total, Expr)
+            ):
+                check = conjunction(check, total % divisor == 0)
                 low = total // divisor
             else:
                 low = (total + (divisor - 1)) // divisor
@@ -168,166 +91,112 @@ def _counts(width, limits, bounds, inferred):
     # Context (e.g. a fixed header, trailer and enclosing length bound) can
     # tighten a repeat even if it carries no explicit length annotation.
     if inferred is not None:
-        if type(low) is int and low < inferred.lo < _LIMIT:
+        if type(low) is int and low < inferred.lo < LIMIT:
             low = inferred.lo
-        if (high is None or type(high) is int) and inferred.hi < _LIMIT:
+        if (high is None or type(high) is int) and inferred.hi < LIMIT:
             high = inferred.hi if high is None else min(high, inferred.hi)
     return (low, high), check
 
 
-def _suffix(width, limits, bounds, domains, *, encoding=False):
+def _suffix(width, limits, bounds, domains, *, inferred=None, hint=None, encoding=False):
     """After i items, can any remaining suffix still meet the length bounds?"""
-    low, high = bounds
-    if width.exact is not None or width.hi == inf:
+    if width.exact is not None or not 0 < width.hi < LIMIT // 16:
         return None
+    low, high = bounds
     if encoding:
         # INIT has already materialized and validated the actual input count.
         low = high = _CTX.hi
     else:
         lower, upper = (_bound(count, domains) for count in bounds)
-        if lower is None or upper is None or max(lower, upper) * width.hi >= _LIMIT // 4:
+        if lower is None or upper is None or max(lower, upper) * width.hi >= LIMIT // 4:
             return None
+
+    def possible(minimum, target_bits):
+        # size + (count - i) * bits vs target_bits, without unsigned subtraction.
+        count, bits = (high, width.hi) if minimum else (low, width.lo)
+        actual = _CTX.size_bits + count * bits
+        target = target_bits + _CTX.i * bits
+        return actual >= target if minimum else actual <= target
+
     check = None
     for kind, length in limits:
-        # size + (count - i) * bits vs length * 8, without unsigned subtraction.
-        minimum = kind == 'min_len'
-        count, bits = (high, width.hi) if minimum else (low, width.lo)
-        possible = _CTX.size_bits + count * bits
-        needed = length * 8 + _CTX.i * bits
-        test = possible >= needed if minimum else possible <= needed
-        check = _conjoin(check, test)
+        check = conjunction(check, possible(kind == 'min_len', length * 8))
+    if inferred is not None:
+        # These bounds include enclosing constraints and remain valid when
+        # an optional header was omitted or cannot safely serve as a hint.
+        size, count = inferred.size, inferred.count
+        if count.lo * width.lo < size.lo < LIMIT // 4:
+            check = conjunction(check, possible(True, size.lo))
+        if size.hi < min(count.hi * width.hi, LIMIT // 4):
+            check = conjunction(check, possible(False, size.hi))
+    if hint is not None:
+        fits = conjunction(possible(True, hint * 8), possible(False, hint * 8))
+        check = conjunction(check, Expr(ExprOp.OR, (hint >= LIMIT // 16, fits)))
     if encoding and check is not None:
-        # Bound both sums even when an unbounded iterable supplies the count.
-        large = _CTX.hi > (_LIMIT // 4 - 1) // width.hi
-        check = Expr('or', (large, check))
+        large = _CTX.hi > (LIMIT // 4 - 1) // width.hi
+        check = Expr(ExprOp.OR, (large, check))
     return check
 
 
-def _encode_suffix(index, site, width, limits, domains):
-    """Prune integer alternatives using the snapshot count and a stable length."""
-    plan = index.plan
-    loop = index.ops[site]
-    if loop.site.role is not Role.FIELD or width.exact is not None or width.hi == inf:
-        return None
-    item = plan.results[site].parts[0]
-    if plan.results[item].type not in (ResultType.INTEGER, ResultType.CHOICE):
-        return None
-    parts = plan.results[item].parts or (item,)
-    if not all(unsigned_range(index.ops.get(part)) is not None for part in parts):
-        return None
-    hint = None
-    patches = index.assignments.get(site, ())
-    if patches:
-        # A direct size assignment at FINISH is an equality with an optional
-        # original input. Never read the reserved field's VALUE here.
-        if len(patches) != 1:
-            return None
-        patch = patches[0]
-        source = patch.inputs[1]._args[0]
-        owner = patch.site
-        if (
-            source._op != 'sizeof'
-            or reference(source) != Ref(loop.site.index, Attr.SIZE)
-            or _bound(source, domains) is None
-            or plan.results[owner.id].type is not ResultType.INTEGER
-            or owner.index >= loop.site.index
-        ):
-            return None
-        hint = Expr('input_hint', (owner.index, owner.name))
-        limits = [('min_len', hint), ('max_len', hint)]
-    else:
-        # Only earlier, immutable scalar lengths are stable throughout a loop.
-        limits = [
-            (kind, length)
-            for kind, length in limits
-            if type(length) is int or (
-                isinstance(length, Expr)
-                and length._op == 'field'
-                and length._args[0] < loop.site.index
-            )
-        ]
-    suffix = _suffix(width, limits, loop.inputs, domains, encoding=True)
-    if suffix is not None and hint is not None:
-        suffix = Expr('or', (hint >= _LIMIT // 16, suffix))
-    return suffix
-
-
-def _repetitions(index, widths, facts, domains, inputs, guards, heads):
+def _lengths(plan, facts, loops):
+    """Only move lengths whose operands are stable at this loop's entry."""
     lengths = defaultdict(dict)
-    for site, guard in index.guards:
-        if site not in index.inits:
+    for site, kind, length in plan.loop_limits:
+        if plan.encoding and isinstance(length, Expr) and length._op != ExprOp.FIELD:
             continue
-        if guard._op in ('min_len', 'max_len'):
-            length = guard._args[1]
-            kinds = (guard._op,)
-        elif guard._op == '==' and not index.plan.encoding:
-            # A delayed assignment check alone can specify the exact target.
-            length, size = guard._args
-            loop = index.entries[site]
-            if (
-                loop.role is not Role.FIELD
-                or not isinstance(size, Expr)
-                or size._op != 'sizeof'
-                or reference(size) != Ref(loop.index, Attr.SIZE)
-                or _bound(size, domains) is None
-                or not isinstance(length, Expr)
-                or length._op != 'field'
-                or length._args[0] >= loop.index
-            ):
+        maximum = _bound(length, facts.domains)
+        if maximum is not None and maximum < LIMIT // 16:
+            lengths[site][kind, structural_key(length)] = (kind, length)
+    if not plan.encoding:
+        for site, index in facts.measured_by.items():
+            if site not in loops:
                 continue
-            kinds = ('min_len', 'max_len')
-        else:
-            continue
-        maximum = _bound(length, domains)
-        if maximum is not None and maximum < _LIMIT // 16:
-            for kind in kinds:
-                lengths[site][kind, _key(length)] = (kind, length)
+            length = Expr(ExprOp.FIELD, (index, plan.fields[index].name))
+            if facts.domains[Ref(index, Attr.VALUE)].bounds.hi < LIMIT // 16:
+                for kind in ('min_len', 'max_len'):
+                    lengths[site][kind, structural_key(length)] = (kind, length)
+    return lengths
 
+
+def _repetitions(index, facts, inputs, guards, heads):
+    plan = index.plan
+    lengths = _lengths(plan, facts, index.inits)
     for site, position in index.inits.items():
-        op = index.ops[site]
-        limits = tuple(lengths[site].values())
-        item = index.plan.results[site].parts[0]
-        width = widths[item]
-        if index.plan.encoding:
-            suffix = _encode_suffix(index, site, width, limits, domains)
-            if suffix is not None:
-                guards[index.leaves[item]] = suffix
-            continue
-        count = facts.fields[op.site.index].count if op.site.role is Role.FIELD else None
-        bounds, check = _counts(width, limits, inputs.get(position, op.inputs), count)
-        if check is not None:
-            guards[position] = check
-        if any(a is not b for a, b in zip(bounds, op.inputs, strict=True)):
-            inputs[position] = bounds
-        if op.inputs[1] is None and bounds[1] is not None:
-            heads.add(index.plan.blocks[position[0]].edges[0].target)
-        suffix = _suffix(width, limits, bounds, domains)
+        op = plan.blocks[position[0]].ops[position[1]]
+        item = plan.results[site].parts[0]
+        width = facts.widths[item]
+        limits = lengths[site].values()
+        field = facts.fields[op.site.index] if op.site.role is Role.FIELD else None
+        bounds = inputs.get(position, op.inputs)
+        hint = None
+        if plan.encoding:
+            if field is None or plan.shapes[item].unsigned is None:
+                continue
+            owner = facts.measured_by.get(site)
+            if owner is not None:
+                hint = Expr(ExprOp.INPUT_HINT, (owner, plan.fields[owner].name))
+        else:
+            count = field.count if field is not None else None
+            bounds, check = _counts(width, limits, bounds, count)
+            if check is not None:
+                guards[position] = check
+            if any(a is not b for a, b in zip(bounds, op.inputs, strict=True)):
+                inputs[position] = bounds
+            if op.inputs[1] is None and bounds[1] is not None:
+                heads.add(plan.blocks[position[0]].edges[0].target)
+        suffix = _suffix(
+            width, limits, bounds, facts.domains,
+            inferred=field, hint=hint, encoding=plan.encoding,
+        )
         if suffix is not None:
             guards[index.leaves[item]] = suffix
 
 
-def transform(plan, children):
+def optimize(plan: Graph) -> Graph:
+    """Rewrite a copy using the shared declaration facts."""
     index = Index(plan)
-    widths = index.widths(children)
-    relations = Relations(index, widths)
-    facts = relations.solve()
-    domains = {}
-    for i, op in index.ops.items():
-        domain = unsigned_range(op)
-        if domain is not None:
-            domains['value', i] = domain.hi
-    for site in plan.fields:
-        result = plan.results[site.id]
-        domains[Ref(site.index, Attr.SIZE)] = min(_LIMIT - 1, widths[site.id].hi)
-        if site.id in relations.aligned:
-            domains['aligned', site.index] = True
-        if result.type is ResultType.LIST:
-            domains[Ref(site.index, Attr.COUNT)] = _LIMIT - 1
-        if result.type is ResultType.CHOICE:
-            domains[Ref(site.index, Attr.BRANCH)] = len(result.parts) - 1
-        if ('value', site.id) in domains:
-            domains[Ref(site.index, Attr.VALUE)] = domains['value', site.id]
-    known = _constants(index)
+    facts = analyze(plan)
+    known = facts.constants
     inputs = {}
     guards = {}
     heads = set()
@@ -341,43 +210,24 @@ def transform(plan, children):
 
     if not plan.encoding and facts.feasible:
         for site, field in zip(plan.fields, facts.fields, strict=True):
-            if field.value is None or site.index in known:
+            if field.value is None or Ref(site.index, Attr.VALUE) in known:
                 continue
-            original = unsigned_range(index.ops[site.id])
-            ref = Expr('field', (site.index, site.name))
+            original = plan.shapes[site.id].unsigned
+            ref = Expr(ExprOp.FIELD, (site.index, site.name))
             test = None
             if field.value.lo > original.lo:
                 test = ref >= field.value.lo
             if field.value.hi < original.hi:
-                test = _conjoin(test, ref <= field.value.hi)
+                test = conjunction(test, ref <= field.value.hi)
             if test is not None:
                 guards[index.leaves[site.id]] = test
 
     if facts.feasible:
-        _repetitions(index, widths, facts, domains, inputs, guards, heads)
+        _repetitions(index, facts, inputs, guards, heads)
     if inputs or guards:
         plan = _apply(plan, inputs, guards, heads)
-    return plan, facts.size
+    return plan
 
 
-def optimize(plan: Graph) -> Graph:
-    """Optimize a standalone graph. Unresolved calls are conservatively opaque."""
-    return transform(plan, {})[0]
-
-
-def optimize_plans(plans, bindings, root=None):
-    """Summarize callees first. The optional root is kept for existing callers."""
-    summaries = {}
-    optimized = {}
-    dependencies = {cls: binding.children for cls, binding in bindings.items()}
-    try:
-        order = tuple(TopologicalSorter(dependencies).static_order())
-    except CycleError:
-        return plans
-    for cls in order:
-        children = {
-            i: summaries[target]
-            for i, target in enumerate(bindings[cls].children)
-        }
-        optimized[cls], summaries[cls] = transform(plans[cls], children)
-    return {cls: optimized[cls] for cls in plans}
+def optimize_plans(plans):
+    return {cls: optimize(plan) for cls, plan in plans.items()}
