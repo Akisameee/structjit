@@ -24,6 +24,26 @@ from structjit.llvm import compile_decoder, compile_encoder
 
 
 class InferenceTests(TestCase):
+    def test_shared_expression_is_bound_once_but_checked_at_each_use(self):
+        length = this.n + 1
+
+        class Packet(Struct):
+            fields = ['n' / UInt8, 'a' / Bytes(length), 'b' / Bytes(length)]
+
+        self.assertEqual(bytes(Packet(n=1, a=b'ab', b=b'cd')), b'\x01abcd')
+        self.assertEqual(len(Packet._analysis.expressions), 1)
+
+        class Other(Struct):
+            fields = ['k' / UInt8]
+
+        check = value.n > 0
+
+        class Invalid(Struct):
+            fields = ['first' / (Packet & check), 'second' / (Other & check)]
+
+        with self.assertRaisesRegex(NameError, 'value.n'):
+            graph(Invalid)
+
     def test_non_integer_sizes_rejected_in_both_directions(self):
         predicate = this.n == 1
         for bad in [
@@ -58,7 +78,7 @@ class InferenceTests(TestCase):
                     invoke()
 
     def test_contextual_expression_types(self):
-        from structjit.inference import ExprType as T, ExprTypes
+        from structjit.analysis.expressions import ExprType as T, ExprScope
 
         class Child(Struct):
             fields = ['size' / UInt8]
@@ -73,7 +93,7 @@ class InferenceTests(TestCase):
                 'mixed' / (UInt16 | Bytes(2)),
             ]
 
-        types = ExprTypes(Packet)
+        types = ExprScope(Packet)
         for expr in [
             this.flag & 8, this.child.size, this.data[0], this.rows[0].size,
             pos, i, sizeof(this.data), bitsizeof(this.flag), branchof(this.width),

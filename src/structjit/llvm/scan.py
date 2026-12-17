@@ -1,9 +1,15 @@
 """Emit resumable search functions for Struct nodes."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, TypeGuard
+
 from llvmlite import ir
 
 from ..expr import COMPARISONS, FIELD_REFS, Expr, ExprOp
-from ..ir import OpType, ResultType, Role, WireType
+from ..ir import Edge, Op, OpType, ResultType, Role, Site, Wire, WireType
+from ..nodes import StructNode
+from .bits import transfer
 from .emitter import (
     BITS,
     BUFFER,
@@ -33,34 +39,41 @@ from .emitter import (
     Emitter,
 )
 
+if TYPE_CHECKING:
+    from .encode import EncodeEmitter
+
+
+def is_encoder(emitter: ScanEmitter) -> TypeGuard[EncodeEmitter]:
+    return emitter.compiler.encoding
+
 
 class ScanEmitter(Emitter):
     """One resumable native function per Struct. No Python calls on branch failure."""
 
     frame_size = FRAME
 
-    def emit(self, root):
+    def emit(self, root: StructNode) -> None:
         b = self.b
         _, self.base, self.floor, resume = self.fn.args
         self.fn_root = root
         self.plan = plan = self.compiler.plans[root]
         self.fail = self.block('backtrack')
         self.error = self.block('error')
-        self.targets = []
+        self.targets: list[ir.Block] = []
         self.child_floor = b.alloca(I64)
         b.store(I64(0), self.child_floor)
         start = self.block('start')
         b.cbranch(resume, self.fail, start)
         b.position_at_end(start)
-        if plan.encoding:
+        if is_encoder(self):
             self.open_struct(root)
         blocks = [self.block(f'search_{i}') for i in range(len(plan.blocks))]
         b.branch(blocks[plan.entry])
         for block, target in zip(plan.blocks, blocks, strict=True):
             b.position_at_end(target)
             # SSA values are local to a block and cannot survive a search edge.
-            self.pending_end = None
-            self.last_value = None
+            self.pending_end: tuple[int, ir.Value] | None = None
+            self.last_value: tuple[Expr, ir.Value, ir.Value] | None = None
             for op in block.ops:
                 self.origin = op.origin
                 self.operation(op)
@@ -77,7 +90,7 @@ class ScanEmitter(Emitter):
         b.store(self.read(frame, 2, STACK), self.ptr(TAPE, USED))
         self.set(CUR, self.read(frame, 3, STACK))
         b.store(self.read(frame, 4, STACK), self.child_floor)
-        if self.compiler.encoding:
+        if is_encoder(self):
             self.restore_inputs(frame)
         dispatch = b.switch(self.read(frame, 0, STACK), self.error)
         for i, target in enumerate(self.targets):
@@ -85,7 +98,7 @@ class ScanEmitter(Emitter):
         b.position_at_end(self.error)
         b.ret(I32(-1))
 
-    def execution_error(self, exc, message):
+    def execution_error(self, exc: type[Exception], message: str) -> None:
         # The failure code crosses child calls unchanged. Only the entry point
         # constructs the Python exception, so successful searches pay no cost.
         if self.origin:
@@ -94,29 +107,29 @@ class ScanEmitter(Emitter):
         code = failures.setdefault((exc, message), -2 - len(failures))
         self.b.ret(I32(code))
 
-    def require(self, condition):
+    def require(self, condition: ir.Value) -> None:
         ok = self.block('ok')
         self.b.cbranch(condition, ok, self.fail)
         self.b.position_at_end(ok)
 
-    def reserve(self, vector, count):
+    def reserve(self, vector: int, count: int) -> ir.Value:
         index = self.b.call(self.compiler.reserve, [self.ptr(vector), I64(count)])
         with self.b.if_then(self.b.icmp_signed('<', index, I64(0)), likely=False):
             self.b.branch(self.error)
         return index
 
-    def save(self, target):
+    def save(self, target: ir.Block) -> None:
         frame = self.reserve(STACK, self.frame_size)
         self.write(frame, 0, I64(len(self.targets)), STACK)
         self.write(frame, 1, self.get(POS), STACK)
         self.write(frame, 2, self.get(TAPE, USED), STACK)
         self.write(frame, 3, self.get(CUR), STACK)
         self.write(frame, 4, self.b.load(self.child_floor), STACK)
-        if self.compiler.encoding:
+        if is_encoder(self):
             self.save_inputs(frame)
         self.targets.append(target)
 
-    def edges(self, edges, blocks):
+    def edges(self, edges: tuple[Edge, ...], blocks: list[ir.Block]) -> None:
         b = self.b
         for i, edge in enumerate(edges):
             last = i + 1 == len(edges)
@@ -133,8 +146,18 @@ class ScanEmitter(Emitter):
             if not last:
                 b.position_at_end(following)
 
-    def operation(self, op):
+    def operation(self, op: Op) -> None:
         kind, site = op.type, op.site
+        if kind is OpType.RETURN:
+            if self.fn_root is self.compiler.root:
+                pos = self.get(POS)
+                if is_encoder(self):
+                    self.require(self.b.icmp_unsigned('==', self.b.and_(pos, I64(7)), I64(0)))
+                else:
+                    self.require(self.b.icmp_unsigned('==', pos, self.get(BITS)))
+            self.b.ret(I32(1))
+            return
+        assert site is not None
         if op.wire is not None and op.wire.type is WireType.INTEGER:
             if op.wire.signed or not 1 <= op.wire.bits <= 63:
                 raise NotImplementedError(f'unsupported LLVM format {op.wire!r}')
@@ -145,6 +168,7 @@ class ScanEmitter(Emitter):
         elif kind is OpType.LEAVE:
             self.leave(site)
         elif kind is OpType.ADVANCE:
+            assert op.wire is not None
             if self.pending_end is None:
                 start = self.get(POS)
                 width = self.width(op.wire, op.inputs)
@@ -161,7 +185,7 @@ class ScanEmitter(Emitter):
             low = self.expr(low)
             high = I64(-1) if high is None else self.expr(high)
             self.require(self.b.icmp_unsigned('<=', low, high))
-            if self.compiler.encoding:
+            if is_encoder(self):
                 low = high = self.prepare_items(low, high)
             self.reserve(TAPE, FIRST_ITEM - HEADER)
             cell = self.get(CUR)
@@ -172,31 +196,23 @@ class ScanEmitter(Emitter):
             self.write(self.get(CUR), VALUE, self.read(self.get(TAPE, USED), -1))
         elif kind in (OpType.CALL, OpType.RESUME):
             self.child(self.target(site), kind is OpType.RESUME)
-        elif kind is OpType.RETURN:
-            if self.fn_root is self.compiler.root:
-                pos = self.get(POS)
-                if self.compiler.encoding:
-                    self.require(self.b.icmp_unsigned('==', self.b.and_(pos, I64(7)), I64(0)))
-                else:
-                    self.require(self.b.icmp_unsigned('==', pos, self.get(BITS)))
-            self.b.ret(I32(1))
         else:
             raise NotImplementedError(kind)
 
-    def target(self, site):
-        return self.compiler.layout.child(self.fn_root, self.plan.results[site.id].target)
+    def target(self, site: Site) -> StructNode:
+        return self.compiler.layout.child(self.fn_root, self.plan.child_index(site))
 
-    def enter(self, site):
+    def enter(self, site: Site) -> None:
         parent = self.get(CUR)
         supplied = None
         if site.role is Role.FIELD:
             self.write(self.base, HEADER + site.index, self.get(TAPE, USED))
-            if self.compiler.encoding:
+            if is_encoder(self):
                 supplied = self.field_input(site)
-        elif site.role is Role.ITEM and self.compiler.encoding:
+        elif site.role is Role.ITEM and is_encoder(self):
             count = self.read(self.get(TAPE, USED), -1)
             supplied = self.checked(self.call('PyTuple_GetItem', self.get_input(parent), count))
-        if self.compiler.encoding:
+        if is_encoder(self):
             supplied = self.input_value(site, supplied)
         size = HEADER
         if self.plan.results[site.id].type is ResultType.STRUCT:
@@ -207,15 +223,15 @@ class ScanEmitter(Emitter):
         if site.role is not Role.FIELD and self.plan.results[site.id].type is ResultType.INTEGER:
             # Unchecked padding and deferred integers can leave without a transfer.
             self.write(cell, VALUE, I64(0))
-        if self.compiler.encoding:
+        if is_encoder(self):
             self.set_input(cell, supplied)
         self.set(CUR, cell)
 
-    def leave(self, site):
+    def leave(self, site: Site) -> None:
         # Recovery can jump directly into this block. Read the active path again.
         cell = self.get(CUR)
         parent = self.read(cell, PARENT)
-        if not self.compiler.encoding:
+        if not is_encoder(self):
             self.write(cell, END, self.get(TAPE, USED))
         if site.role is Role.BRANCH:
             self.write(parent, TAG, I64(site.index))
@@ -225,7 +241,7 @@ class ScanEmitter(Emitter):
             self.write(self.reserve(TAPE, 1), 0, count)
         self.set(CUR, parent)
 
-    def child(self, target, resume):
+    def child(self, target: StructNode, resume: bool) -> None:
         b = self.b
         if not resume:
             b.store(self.get(STACK, USED), self.child_floor)
@@ -238,10 +254,10 @@ class ScanEmitter(Emitter):
         self.require(b.icmp_signed('>', status, I32(0)))
         self.write(self.get(CUR), VALUE, I64(0))
 
-    def truth(self, number):
+    def truth(self, number: ir.Value) -> ir.Value:
         return self.b.icmp_unsigned('!=', number, I64(0))
 
-    def scalar(self, number, missing):
+    def scalar(self, number: ir.Value, missing: str) -> ir.Value:
         absent = self.b.icmp_signed('==', number, I64(-1))
         if missing == 'false':
             return self.b.select(absent, I64(0), number)
@@ -250,7 +266,7 @@ class ScanEmitter(Emitter):
                 self.execution_error(TypeError, 'missing value in numeric expression')
         return number
 
-    def context(self, name):
+    def context(self, name: str) -> ir.Value:
         b = self.b
         if name == 'pending':
             pending = b.icmp_unsigned('>', self.get(STACK, USED), b.load(self.child_floor))
@@ -266,11 +282,11 @@ class ScanEmitter(Emitter):
             return b.sub(self.get(POS), self.read(cell, START))
         if name == 'absent':
             return b.zext(b.icmp_signed('==', self.read(cell, VALUE), I64(-1)), I64)
-        if name == 'input_absent' and self.compiler.encoding:
+        if name == 'input_absent' and is_encoder(self):
             return b.zext(self.absent(self.get_input(cell)), I64)
         raise NotImplementedError(f'unknown context reference ctx.{name}')
 
-    def bytes_equal(self, literal):
+    def bytes_equal(self, literal: bytes) -> ir.Value:
         """Compare just the candidate span, without boxing it or reading past it."""
         b = self.b
         cell = self.get(CUR)
@@ -285,7 +301,7 @@ class ScanEmitter(Emitter):
         constant.linkage = 'internal'
         constant.global_constant = True
         constant.initializer = ir.Constant(array, bytearray(literal))
-        if self.compiler.encoding:
+        if is_encoder(self):
             data = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
         else:
             data = self.get(DATA)
@@ -310,7 +326,7 @@ class ScanEmitter(Emitter):
         equal.add_incoming(I1(1), more)
         return equal
 
-    def expr(self, expr, missing='error'):
+    def expr(self, expr: int | Expr, missing: str = 'error') -> ir.Value:
         b = self.b
         if isinstance(expr, int) and 0 <= expr < 1 << 63:
             return I64(int(expr))
@@ -333,7 +349,7 @@ class ScanEmitter(Emitter):
                 return bits
             self.require(b.icmp_unsigned('==', b.and_(bits, I64(7)), I64(0)))
             return b.lshr(bits, I64(3))
-        if op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT) and self.compiler.encoding:
+        if op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT) and is_encoder(self):
             return self.input_length(op, args[0])
         if op == ExprOp.LITERAL:
             return self.expr(args[0], missing)
@@ -443,7 +459,7 @@ class ScanEmitter(Emitter):
             return (b.urem if op == ExprOp.MOD else b.udiv)(left, right)
         raise NotImplementedError(f'unsupported LLVM expression: {expr!r}')
 
-    def width(self, wire, inputs):
+    def width(self, wire: Wire, inputs: tuple) -> ir.Value:
         b = self.b
         if wire.type is WireType.ALIGN:
             if type(inputs[0]) is not int or not 1 <= inputs[0] <= 1 << 56:
@@ -463,45 +479,17 @@ class ScanEmitter(Emitter):
             raise NotImplementedError(f'unsupported LLVM format {wire!r}')
         return width
 
-    def byte_order(self, wire, number):
-        b = self.b
-        if wire.type is WireType.INTEGER and wire.endian == 'little' and wire.bits > 8:
-            if wire.bits % 8:
-                raise NotImplementedError('LLVM little-endian width must use whole bytes')
-            number = b.lshr(b.bswap(number), I64(64 - wire.bits))
-        return number
-
-    def bits(self, start, end):
-        """Read only bits in [start, end). The caller checked the whole range."""
-        b = self.b
-        before = b.block
-        test, step, done = self.block('bits'), self.block('shift'), self.block('read')
-        b.branch(test)
-        b.position_at_end(test)
-        at, acc = b.phi(I64), b.phi(I64)
-        at.add_incoming(start, before)
-        acc.add_incoming(I64(0), before)
-        b.cbranch(b.icmp_unsigned('<', at, end), step, done)
-        b.position_at_end(step)
-        byte = b.load(b.gep(self.get(DATA), [b.lshr(at, I64(3))]))
-        shift = b.and_(b.not_(at), I64(7))
-        bit = b.and_(b.lshr(b.zext(byte, I64), shift), I64(1))
-        acc.add_incoming(b.or_(b.shl(acc, I64(1)), bit), step)
-        at.add_incoming(b.add(at, I64(1)), step)
-        b.branch(test)
-        b.position_at_end(done)
-        return acc
-
-    def ensure_span(self, start, width, wire):
+    def ensure_span(self, start: ir.Value, width: ir.Value, wire: Wire) -> ir.Value:
         remaining = self.b.sub(self.get(BITS), start)
         self.require(self.b.icmp_unsigned('<=', width, remaining))
         return self.b.add(start, width)
 
-    def span(self, op, expr, size=None):
+    def span(self, op: Op, expr: Expr, size: ir.Value | None = None) -> tuple[ir.Value, ir.Value]:
         """Check access before touching memory. Reuse the end for the next ADVANCE."""
         b = self.b
         offset, extent = expr._args
         wire = op.wire
+        assert wire is not None and op.site is not None
         if offset._op == ExprOp.POS:
             start = self.get(POS)
         else:
@@ -527,14 +515,15 @@ class ScanEmitter(Emitter):
                 self.execution_error(NotImplementedError, 'LLVM Bytes requires byte alignment')
         return start, end
 
-    def assign(self, op):
+    def assign(self, op: Op) -> None:
+        assert op.wire is not None
         _, source = op.inputs
         if source._op == ExprOp.BUFFER:
             start, end = self.span(op, source)
             if op.wire.type is WireType.BYTES:
                 number = self.b.lshr(self.b.sub(end, start), I64(3))
             else:
-                number = self.byte_order(op.wire, self.bits(start, end))
+                number = transfer(self.b, self.get(DATA), start, end, op.wire)
         elif source._op == ExprOp.LITERAL and source._args[0] is None:
             number = I64(-1)
         else:

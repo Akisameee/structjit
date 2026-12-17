@@ -124,6 +124,7 @@ else:
     raise AssertionError('forward match was skipped')
 raw = bytes([1, 5, 7, 8 if warm else 7, 44 if warm else 33, 1, 2, 255])
 assert bytes(Frame(items=[{'n': 258}])) == raw
+assert bytes(Frame(items=({'n': 258},))) == raw
 obj = Frame.decode(raw)
 assert type(obj) is Frame and type(obj.items[0]) is Child
 assert obj.items[0].n == 258 and bytes(obj) == raw

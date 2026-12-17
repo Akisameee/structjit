@@ -4,12 +4,48 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from structjit import OPTIONAL, Assert, Bytes, Node, Repeat, Struct, UInt8, UInt16, this, value
-from structjit.ir import graph
+from structjit.ir import OpType, graph
 from structjit.llvm import compile_decoder, compile_encoder
 from structjit.nodes import ChoiceNode, EmptyNode
 
 
 class LoweringTests(TestCase):
+    def test_patch_uses_the_reserved_integer_format(self):
+        class Packet(Struct):
+            fields = ['copy' / UInt16(endian='little') << this.tail, 'tail' / UInt16]
+
+        plan = graph(Packet, encoding=True)
+        ops = [
+            op
+            for block in plan.blocks
+            for op in block.ops
+            if op.site is plan.fields[0] and op.wire is not None
+        ]
+        self.assertEqual([op.type for op in ops], [OpType.ADVANCE, OpType.SET, OpType.SET])
+        self.assertIs(ops[0].wire, ops[1].wire)
+        self.assertIs(ops[0].wire, ops[2].wire)
+        self.assertEqual(bytes(Packet(tail=0x1234)), b'\x34\x12\x12\x34')
+
+    def test_reused_nested_declaration_has_distinct_sites(self):
+        pair = (UInt8 | UInt16) * 2
+
+        class Packet(Struct):
+            fields = ['a' / pair, Assert(True), 'b' / pair]
+
+        for encoding in (False, True):
+            plan = graph(Packet, encoding=encoding)
+            self.assertEqual(tuple(site.id for site in plan.fields), plan.constraints.field_sites)
+            entered = [
+                op.site.id
+                for block in plan.blocks
+                for op in block.ops
+                if op.type is OpType.ENTER
+            ]
+            self.assertCountEqual(entered, range(len(plan.results)))
+            for field in plan.fields:
+                item, = plan.results[field.id].parts
+                self.assertEqual(len(plan.results[item].parts), 2)
+
     def test_standalone_assert_only_generates_guards(self):
         class Frame(Struct):
             fields = [Assert(True), 'n' / UInt8, Assert(this.n == 2), Assert(True)]

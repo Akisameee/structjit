@@ -2,12 +2,11 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING
 
-from .expr import Expr, ExprOp
-
-if TYPE_CHECKING:
-    from .constraints import Constraints
+from ..analysis.constraints import Constraints
+from ..analysis.domain import Result, Shape
+from ..expr import Expr, ExprOp
+from ..nodes import Endian
 
 
 class OpType(Enum):
@@ -42,15 +41,6 @@ class WireType(Enum):
     PADDING = auto()
 
 
-class ResultType(Enum):
-    INTEGER = auto()
-    BYTES = auto()
-    NONE = auto()
-    STRUCT = auto()
-    CHOICE = auto()
-    LIST = auto()
-
-
 @dataclass(frozen=True, slots=True)
 class Wire:
     """Static format of a primitive. Dynamic operands are evaluated at the op."""
@@ -58,10 +48,10 @@ class Wire:
     type: WireType
     bits: int = 0
     signed: bool = False
-    endian: str = 'big'
+    endian: Endian = 'big'
     checked: bool = False
 
-    def width(self, inputs):
+    def width(self, inputs: tuple) -> int | Expr:
         if self.type is WireType.INTEGER:
             return self.bits
         if self.type is WireType.BYTES:
@@ -70,7 +60,7 @@ class Wire:
             return Expr(ExprOp.ALIGN_BITS, inputs)
         return inputs[0]
 
-    def describe(self, inputs):
+    def describe(self, inputs: tuple) -> str:
         if self.type is WireType.INTEGER:
             label = 'Int' if self.signed else 'UInt'
             return f'{label}{self.bits}' + (' little' if self.endian == 'little' else '')
@@ -78,15 +68,6 @@ class Wire:
             return 'Empty'
         label = self.type.name.title()
         return f'{label}({inputs[0]!r})' if inputs else label
-
-
-@dataclass(frozen=True, slots=True)
-class Result:
-    """Indexed by site id. Parts are branch or list item ids, target is a child graph."""
-
-    type: ResultType
-    parts: tuple[int, ...] = ()
-    target: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,37 +117,46 @@ class Graph:
     blocks: tuple[Block, ...]
     fields: tuple[Site, ...]
     children: tuple[str, ...]
-    constraints: 'Constraints'
+    constraints: Constraints
     loop_limits: tuple[tuple[int, str, Expr | int], ...]
     entry: int = 0
 
     @property
-    def results(self):
+    def results(self) -> tuple[Result, ...]:
         return self.constraints.results
 
     @property
-    def shapes(self):
+    def shapes(self) -> tuple[Shape, ...]:
         return self.constraints.shapes
 
-    def __str__(self):
+    def child_index(self, site: Site) -> int:
+        target = self.results[site.id].target
+        assert target is not None
+        return target
+
+    def __str__(self) -> str:
         direction = 'encode' if self.encoding else 'decode'
         lines = [f'{direction} {self.name}']
         for i, block in enumerate(self.blocks):
             lines.append(f'B{i}')
             for op in block.ops:
                 label = op.type.name
-                site = op.site
+                site, wire = op.site, op.wire
+                if site is None:
+                    lines.append('    ' + label)
+                    continue
                 if op.type in (OpType.CALL, OpType.RESUME):
-                    label += ' ' + self.children[self.results[site.id].target]
+                    label += ' ' + self.children[self.child_index(site)]
                 elif op.type is OpType.SET:
                     target, source = op.inputs
                     label += f' {target!r} ← {source!r}'
-                    if op.wire.signed or op.wire.endian != 'big':
-                        label += f' [{op.wire.describe(())}]'
-                elif op.type is OpType.ADVANCE and op.wire.type is WireType.INTEGER:
-                    label += f' {op.wire.bits}'
-                elif op.wire is not None:
-                    label += ' ' + op.wire.describe(op.inputs)
+                    if wire and (wire.signed or wire.endian != 'big'):
+                        label += f' [{wire.describe(())}]'
+                elif wire is not None:
+                    if op.type is OpType.ADVANCE and wire.type is WireType.INTEGER:
+                        label += f' {wire.bits}'
+                    else:
+                        label += ' ' + wire.describe(op.inputs)
                 elif op.type is OpType.INIT:
                     label += f' Repeat{op.inputs!r}'
                 elif op.type is OpType.ENTER:
@@ -176,9 +166,7 @@ class Graph:
                         label += f' branch {site.index}'
                     else:
                         label += ' item'
-                if site is not None:
-                    label += f' @{site.id}'
-                lines.append('    ' + label)
+                lines.append(f'    {label} @{site.id}')
             for edge in block.edges:
                 guard = edge.guard
                 label = f'    -> B{edge.target}'
@@ -186,9 +174,3 @@ class Graph:
                     label += f' if {guard!r}'
                 lines.append(label + (' commit' if edge.commit else ''))
         return '\n'.join(lines)
-
-
-def graph(cls, *, encoding=False):
-    from .lower import bind_graph
-
-    return bind_graph(cls, encoding=encoding).graph

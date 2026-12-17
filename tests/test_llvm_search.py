@@ -1,8 +1,5 @@
 import sys
 from itertools import product
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 
 from structjit import (
     MANY,
@@ -22,6 +19,7 @@ from structjit import (
     this,
     value,
 )
+from tests.support import CodecTestCase
 
 
 def samples(max_width):
@@ -48,29 +46,13 @@ class Row(Struct):
     ]
 
 
-class LLVMDecoderTests(TestCase):
-    def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-
+class LLVMDecoderTests(CodecTestCase):
     def compile(self, cls):
-        return llvm.compile_decoder(cls, directory=Path(self.tmp.name))
+        return llvm.compile_decoder(cls, directory=self.directory)
 
     def compare(self, cls, inputs):
-        codec = self.compile(cls)
-        encode = llvm.compile_encoder(cls, directory=Path(self.tmp.name)).encode
-        for raw in inputs:
-            try:
-                obj = cls.decode(raw)
-            except DecodeError:
-                with self.assertRaises(DecodeError, msg=raw.hex()):
-                    codec.decode(raw)
-            else:
-                actual = codec.decode(raw)
-                self.assertEqual(repr(actual), repr(obj), raw.hex())
-                expected = bytes(obj)
-                self.assertEqual(bytes(actual), expected)
-                self.assertEqual(encode(actual), expected, raw.hex())
+        encode, decode = self.compiled(cls)
+        self.compare_decoders(cls.decode, decode, inputs, encode=encode)
 
     def test_custom_next_is_not_silently_compiled_as_uint(self):
         class Reject(UInt):

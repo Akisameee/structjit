@@ -1,14 +1,20 @@
 """Direction-independent constraints on successful candidates of a Struct."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from math import inf
 from types import MappingProxyType
 
-from .dependencies import Attr, Ref, reference
-from .domain import LIMIT, Conflict, Interval, Measure, Shape, Solver, Variable, constant, number
-from .expr import COMPARISONS, Expr, ExprOp
-from .ir import Result, ResultType
+from ..expr import COMPARISONS, Expr, ExprOp
+from .domain import (
+    LIMIT, Conflict, Interval, Measure, MeasureKey, Measurements, Result, ResultType, Shape,
+    Solver, Variable, constant, number,
+)
+from .expressions import Attr, Ref, reference
+
+type RepeatBounds = tuple[int | Expr, int | Expr | None]
+type Extent = tuple[int | Expr] | RepeatBounds
 
 _ORDERED = tuple(op for op in COMPARISONS if op != ExprOp.NE)
 
@@ -29,8 +35,8 @@ class Facts:
     feasible: bool
     widths: tuple[Interval, ...]
     # These bounds justify arithmetic safety before later checks have run.
-    domains: Mapping[Ref | tuple[str, int], Measure]
-    constants: Mapping[Ref, Measure]
+    domains: Measurements
+    constants: Measurements
     measured_by: Mapping[int, int]  # measured site -> earlier field index
 
 
@@ -41,13 +47,13 @@ class Constraints:
     shapes: tuple[Shape, ...]
     results: tuple[Result, ...]
     field_sites: tuple[int, ...]
-    children: tuple['Constraints', ...] = field(repr=False)
-    extents: Mapping[int, tuple]  # bit width or (minimum count, maximum count)
+    children: tuple[Constraints, ...] = field(repr=False)
+    extents: Mapping[int, Extent]  # bit width or (minimum count, maximum count)
     assignments: Mapping[int, int | Expr]
-    checks: tuple[tuple[int | None, str, Expr | int], ...]
+    checks: Mapping[int | None, tuple[tuple[str, Expr | int], ...]]
     _facts: Facts | None = field(default=None, init=False, repr=False)
 
-    def solve(self, children=None):
+    def solve(self, children: Mapping[int, Interval] | None = None) -> Facts:
         # Each child belongs to its own scope. Never substitute its expressions
         # into the caller. A caller-supplied summary is local to that query.
         if self._facts is None:
@@ -64,52 +70,60 @@ class Constraints:
                     object.__setattr__(current, '_facts', facts)
         if children:
             return _Relations(self, children).solve()
+        assert self._facts is not None
         return self._facts
 
 
 class _Relations:
     """Build a transient solver from the bound rules shared by both directions."""
 
-    def __init__(self, layout, overrides=None):
+    def __init__(
+        self,
+        layout: Constraints,
+        overrides: Mapping[int, Interval] | None = None,
+    ) -> None:
         self.layout = layout
         self.solver = Solver()
-        self.values = {}
-        self.sizes = {}
-        self.counts = {}
+        self.values: dict[int, Variable] = {}
+        self.sizes: dict[int | None, Variable] = {}
+        self.counts: dict[int, Variable] = {}
         self.positions = [Variable(constant(0))]
-        self.domains = {}
-        self.constants = {}
-        self.measured_by = {}
+        self.domains: dict[MeasureKey, Measure] = {}
+        self.constants: dict[MeasureKey, Measure] = {}
+        self.measured_by: dict[int, int] = {}
         self.indices = {site: index for index, site in enumerate(layout.field_sites)}
         self.widths = [shape.width for shape in layout.shapes]
-        self.lengths = {}
-        checks = {}
-        for site, kind, expr in layout.checks:
-            checks.setdefault(site, []).append((kind, expr))
-        self.checks = checks
+        self.lengths: dict[int, Variable] = {}
         self.summarize(overrides or {})
 
-    def summarize(self, overrides):
+    def summarize(self, overrides: Mapping[int, Interval]) -> None:
         layout = self.layout
         for site in reversed(range(len(layout.results))):
             result = layout.results[site]
             shape = layout.shapes[site]
             width = shape.width
             domain = shape.unsigned
-            if result.type is ResultType.STRUCT:
-                child = layout.children[result.target]._facts
+            if result.target is not None:
+                child = layout.children[result.target].solve()
                 if child.feasible:
                     width = overrides.get(result.target, child.size)
-            elif result.type is ResultType.LIST:
-                width = self.widths[result.parts[0]] * shape.count
-            elif result.type is ResultType.CHOICE:
-                width = Interval.union([self.widths[p] for p in result.parts])
-                if domain is not None:
-                    domain = Interval.union([self.values[p].bounds for p in result.parts])
+            elif result.parts:
+                parts = result.parts
+                if any(self.widths[p] != layout.shapes[p].width for p in parts):
+                    if shape.count is not None:
+                        width = self.widths[parts[0]] * shape.count
+                    else:
+                        width = Interval.union([self.widths[p] for p in parts])
+                if domain is not None and any(
+                    self.values[p].bounds != layout.shapes[p].unsigned
+                    for p in parts
+                ):
+                    domain = Interval.union([self.values[p].bounds for p in parts])
             self.widths[site] = width
             self.sizes[site] = Variable(width)
             if domain is not None:
                 self.values[site] = Variable(domain)
+            if shape.unsigned is not None:
                 self.domains['value', site] = Measure(shape.unsigned)
             if site in self.indices:
                 index = self.indices[site]
@@ -118,12 +132,12 @@ class _Relations:
                 self.domains[Ref(index, Attr.SIZE)] = Measure(
                     Interval(0, min(LIMIT - 1, shape.width.hi)), aligned=shape.aligned,
                 )
-                if result.type is ResultType.LIST:
+                if shape.count is not None:
                     self.counts[site] = Variable(shape.count)
                     self.domains[Ref(index, Attr.COUNT)] = Measure(Interval(0, LIMIT - 1))
                 elif result.type is ResultType.CHOICE:
                     self.domains[Ref(index, Attr.BRANCH)] = Measure(Interval(0, len(result.parts) - 1))
-            elif not shape.nullable and (site in self.checks or site in layout.assignments):
+            elif not shape.nullable and (site in layout.checks or site in layout.assignments):
                 # Solve an optional branch or item in isolation. No outer
                 # variable is reachable and a conflict cannot reject its siblings.
                 local = Solver()
@@ -136,14 +150,14 @@ class _Relations:
                 else:
                     self.widths[site] = self.sizes[site].bounds
 
-    def build(self):
+    def build(self) -> None:
         for site in self.layout.field_sites:
             self.positions.append(self.solver.add(self.positions[-1], self.sizes[site]))
         self.sizes[None] = self.positions[-1]
         for site in self.layout.field_sites:
             if site in self.layout.extents:
                 extent = self.layout.extents[site]
-                if self.layout.results[site].type is ResultType.LIST:
+                if len(extent) == 2:
                     self.repeat(site, extent)
                 else:
                     operand = self.term(extent[0], site, self.solver)
@@ -153,16 +167,16 @@ class _Relations:
                 self.constrain(site, self.solver)
         self.constrain(None, self.solver)
 
-    def constrain(self, site, solver):
-        value = self.values.get(site)
-        if value is not None and site in self.layout.assignments:
+    def constrain(self, site: int | None, solver: Solver) -> None:
+        value = self.values.get(site) if site is not None else None
+        if site is not None and value is not None and site in self.layout.assignments:
             source = self.layout.assignments[site]
             term = self.term(source, site, solver)
             if term is not None:
                 solver.equal(value, term)
                 if solver is self.solver:
                     self.assignment(site, source)
-        for kind, expr in self.checks.get(site, ()):
+        for kind, expr in self.layout.checks.get(site, ()):
             if kind != 'match':
                 limit = self.term(expr, site, solver)
                 if limit is not None:
@@ -177,23 +191,30 @@ class _Relations:
                 a, b = (self.term(arg, site, solver) for arg in (left, right))
                 if a is not None and b is not None:
                     self.compare(solver, expr._op, a, b)
-                    if solver is self.solver and expr._op == ExprOp.EQ and a is value:
+                    if (
+                        site is not None
+                        and solver is self.solver
+                        and expr._op == ExprOp.EQ
+                        and a is value
+                    ):
                         self.record_constant(site, right)
 
-    def record_constant(self, site, source):
+    def record_constant(self, site: int, source: object) -> None:
         # Only a direct check on this field dominates subsequent layouts.
         if type(source) is int and 0 <= source < LIMIT:
             self.constants[Ref(self.indices[site], Attr.VALUE)] = number(source)
 
-    def assignment(self, site, source):
+    def assignment(self, site: int, source: int | Expr) -> None:
         self.record_constant(site, source)
         if isinstance(source, Expr) and source._op == ExprOp.SIZEOF:
-            target = reference(source).index
+            ref = reference(source)
+            assert ref is not None
+            target = ref.index
             owner = self.indices[site]
             if owner < target:
                 self.measured_by.setdefault(self.layout.field_sites[target], owner)
 
-    def repeat(self, site, bounds):
+    def repeat(self, site: int, bounds: RepeatBounds) -> None:
         solver = self.solver
         count, size = self.counts[site], self.sizes[site]
         low, high = (self.term(arg, site, solver) for arg in bounds)
@@ -206,10 +227,10 @@ class _Relations:
             solver.equal(size, solver.multiply(count, Variable(width)))
         else:
             solver.le(solver.multiply(count, Variable(constant(width.lo))), size)
-            if width.hi < inf:
+            if isinstance(width.hi, int):
                 solver.le(size, solver.multiply(count, Variable(constant(width.hi))))
 
-    def term(self, expr, current, solver):
+    def term(self, expr: object, current: int | None, solver: Solver) -> Variable | None:
         if type(expr) is int and expr >= 0:
             return Variable(constant(expr))
         if not isinstance(expr, Expr):
@@ -237,7 +258,7 @@ class _Relations:
                     solver.equal(self.sizes[site], bits)
                 return self.lengths[site]
             return None
-        if op == ExprOp.VALUE:
+        if op == ExprOp.VALUE and current is not None:
             return self.values.get(current)
         if op in (ExprOp.ADD, ExprOp.MUL):
             a, b = (self.term(arg, current, solver) for arg in args)
@@ -246,7 +267,7 @@ class _Relations:
         return None
 
     @staticmethod
-    def compare(solver, op, a, b):
+    def compare(solver: Solver, op: ExprOp, a: Variable, b: Variable) -> None:
         if op == ExprOp.EQ:
             solver.equal(a, b)
         else:
@@ -254,7 +275,7 @@ class _Relations:
                 a, b = b, a
             solver.le(a, b, int(op in (ExprOp.LT, ExprOp.GT)))
 
-    def solve(self):
+    def solve(self) -> Facts:
         fields = []
         total = Interval()
         try:

@@ -1,17 +1,9 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
-
 from structjit import MANY, Assert, Struct, UInt8, UInt16, countof, sizeof, sjit, this
 from structjit.llvm import compile_encoder
+from tests.support import CodecTestCase
 
 
-class Defaults(TestCase):
-    def setUp(self):
-        cache = TemporaryDirectory()
-        self.addCleanup(cache.cleanup)
-        self.path = Path(cache.name)
-
+class Defaults(CodecTestCase):
     def test_names_reserve_class_api_and_inherited_members(self):
         class Base(Struct):
             def custom(self):
@@ -35,7 +27,7 @@ class Defaults(TestCase):
             calls.append(None)
             return []
 
-        @sjit(directory=self.path)
+        @sjit(directory=self.directory)
         class Packet(Struct):
             fields = ['items' / (UInt8 * MANY)(default_factory=make)]
 
@@ -65,7 +57,7 @@ class Defaults(TestCase):
                 Assert(sizeof(this.n) == 2),
             ]
 
-        for encode in (bytes, compile_encoder(Packet, directory=self.path).encode):
+        for encode in (bytes, compile_encoder(Packet, directory=self.directory).encode):
             self.assertEqual(encode(Packet(flags=0, n=2, tail=2)), b'\x00\x00\x02\x02')
             self.assertEqual(encode(Packet(flags=1, n=2, tail=2, opt=3)), b'\x01\x00\x02\x03\x02')
             self.assertFalse(calls)
@@ -89,7 +81,7 @@ class Defaults(TestCase):
         class Packet(Struct):
             fields = ['items' / (Child * 2)]
 
-        for encode in (bytes, compile_encoder(Packet, directory=self.path).encode):
+        for encode in (bytes, compile_encoder(Packet, directory=self.directory).encode):
             calls.clear()
             shared = {}
             self.assertEqual(encode(Packet(items=[shared, shared])), b'\x01\x01\x01\x02')
@@ -101,7 +93,7 @@ class Defaults(TestCase):
             class Record(Struct):
                 fields = ['v' / UInt8(default_factory=factory)]
 
-            return compile_encoder(Record, directory=self.path)
+            return compile_encoder(Record, directory=self.directory)
 
         def fail():
             raise RuntimeError('factory failed')

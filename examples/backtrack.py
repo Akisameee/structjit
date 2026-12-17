@@ -5,25 +5,25 @@ from structjit.python import Search
 
 
 class Child(Struct):
+    number: int
     fields = ['number' / UInt8 | UInt16]
 
 
 class Pair(Struct):
+    items: list[Child]
     fields = ['items' / Child * 2, 'end' / UInt8 << 255]
 
 
 class Trace(Search):
-    def advance(self, width):
+    def advance(self, width: int) -> None:
         at = self.at
-        ok = super().advance(width)
-        result = int.from_bytes(self.data[at // 8:self.at // 8]) if ok else 'truncated'
+        super().advance(width)
+        result = int.from_bytes(self.data[at // 8:self.at // 8])
         print(f'  read UInt{width} at bit {at} -> {result}')
-        return ok
 
     def backtrack(self):
         resume = super().backtrack()
-        if resume is not None:
-            print(f'  resume at bit {self.at}')
+        print(f'  resume at bit {self.at}')
         return resume
 
 

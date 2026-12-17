@@ -1,9 +1,15 @@
 """Native Struct input, counted repetition and bit writes for the shared search."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Mapping
 
+from llvmlite import ir
+
 from ..expr import MISSING, Expr, ExprOp
-from ..ir import DefaultType, Role, WireType
+from ..ir import DefaultType, Op, Role, Site, Wire, WireType
+from ..nodes import StructNode
+from .bits import transfer
 from .emitter import (
     BUFFER,
     CUR,
@@ -35,30 +41,36 @@ class EncodeEmitter(ScanEmitter):
     def refs(self):
         return self.get(REFS)
 
-    def check_error(self, bad):
+    def check_error(self, bad: ir.Value) -> None:
         with self.b.if_then(bad, likely=False):
             self.b.branch(self.error)
 
-    def checked(self, obj):
+    def checked(self, obj: ir.Value) -> ir.Value:
         self.check_error(self.b.icmp_unsigned('==', obj, NULL))
         return obj
 
-    def instance(self, obj, cls):
+    def instance(self, obj: ir.Value, cls: type | tuple[type, ...]) -> ir.Value:
         result = self.call('PyObject_IsInstance', obj, self.ref(cls))
         self.check_error(self.b.icmp_signed('<', result, I32(0)))
         return self.b.icmp_signed('>', result, I32(0))
 
-    def pin(self, obj, *, owned=False):
+    def exact_types(self, obj: ir.Value, *classes: type) -> tuple[ir.Value, ...]:
+        kind = self.checked(self.call('PyObject_Type', obj))
+        matches = tuple(self.b.icmp_unsigned('==', kind, self.ref(cls)) for cls in classes)
+        self.call('Py_DecRef', kind)
+        return matches
+
+    def pin(self, obj: ir.Value, *, owned: bool = False) -> None:
         # Borrowed field values must survive arbitrary iterator side effects.
         status = self.call('PyList_Append', self.get(OWNERS), obj)
         if owned:
             self.call('Py_DecRef', obj)
         self.check_error(self.b.icmp_signed('<', status, I32(0)))
 
-    def save_inputs(self, frame):
+    def save_inputs(self, frame: ir.Value) -> None:
         self.write(frame, FRAME, self.call('PyList_Size', self.get(OWNERS)), STACK)
 
-    def restore_inputs(self, frame):
+    def restore_inputs(self, frame: ir.Value) -> None:
         owners = self.get(OWNERS)
         start = self.read(frame, FRAME, STACK)
         end = self.call('PyList_Size', owners)
@@ -66,13 +78,13 @@ class EncodeEmitter(ScanEmitter):
             status = self.call('PyList_SetSlice', owners, start, end, NULL)
             self.check_error(self.b.icmp_signed('<', status, I32(0)))
 
-    def get_input(self, cell):
+    def get_input(self, cell: ir.Value) -> ir.Value:
         return self.b.inttoptr(self.read(cell, INPUT), PTR)
 
-    def set_input(self, cell, obj):
+    def set_input(self, cell: ir.Value, obj: ir.Value) -> None:
         self.write(cell, INPUT, self.b.ptrtoint(obj, I64))
 
-    def open_struct(self, root):
+    def open_struct(self, root: StructNode) -> None:
         source = self.get_input(self.base)
         with self.b.if_else(self.instance(source, root)) as (record, mapping):
             with record:
@@ -88,7 +100,7 @@ class EncodeEmitter(ScanEmitter):
             self.pin(memo, owned=True)
             self.write(self.base, FACTORIES, self.b.ptrtoint(memo, I64))
 
-    def field_input(self, site):
+    def field_input(self, site: Site) -> ir.Value:
         b = self.b
         missing = self.ref(MISSING)
         if site.name is None:
@@ -103,7 +115,7 @@ class EncodeEmitter(ScanEmitter):
                 self.pin(obj)
         return b.select(absent, missing, obj)
 
-    def input_value(self, site, supplied):
+    def input_value(self, site: Site, supplied: ir.Value | None) -> ir.Value:
         if supplied is None:
             supplied = self.get_input(self.get(CUR))
         if site.default_type is DefaultType.NONE:
@@ -136,38 +148,48 @@ class EncodeEmitter(ScanEmitter):
         result.add_incoming(generated, ready)
         return result
 
-    def absent(self, obj):
+    def absent(self, obj: ir.Value) -> ir.Value:
         return self.b.or_(
             self.b.icmp_unsigned('==', obj, self.ref(MISSING)),
             self.b.icmp_unsigned('==', obj, self.ref(None)),
         )
 
-    def sequence(self, source):
-        """Retain both the original and snapshot across retries, keyed by identity."""
+    def sequence(self, source: ir.Value) -> ir.Value:
+        """A built-in tuple is already stable. Other inputs share a snapshot across retries."""
+        b = self.b
+        self.compiler.uses_sequences = True
+        is_tuple, is_list = self.exact_types(source, tuple, list)
+        direct = b.block
+        with b.if_then(b.not_(is_tuple)):
+            snapshot = self.snapshot(source, is_list)
+            loaded = b.block
+        result = b.phi(PTR)
+        result.add_incoming(source, direct)
+        result.add_incoming(snapshot, loaded)
+        return result
+
+    def snapshot(self, source: ir.Value, is_list: ir.Value) -> ir.Value:
         b = self.b
         cache = self.get(SEQUENCES)
         key = self.checked(self.call('PyLong_FromVoidPtr', source))
-        self.pin(key, owned=True)
         pair = self.call('PyDict_GetItemWithError', cache, key)
         with b.if_else(b.icmp_unsigned('==', pair, NULL)) as (first, retry):
             with first:
+                self.pin(key, owned=True)
                 self.check_error(b.icmp_unsigned('!=', self.call('PyErr_Occurred'), NULL))
-                with b.if_then(b.not_(self.instance(source, (list, tuple)))):
+                with b.if_then(b.not_(is_list)):
                     self.require(b.not_(self.instance(source, (Mapping, str))))
                     self.require(self.instance(source, Iterable))
                 snapshot = self.checked(self.call('PySequence_Tuple', source))
-                entry = self.call('PyTuple_New', I64(2))
-                with b.if_then(b.icmp_unsigned('==', entry, NULL), likely=False):
-                    self.call('Py_DecRef', snapshot)
-                    b.branch(self.error)
-                self.call('Py_IncRef', source)
-                self.call('PyTuple_SetItem', entry, I64(0), source)
-                self.call('PyTuple_SetItem', entry, I64(1), snapshot)
+                entry = self.call('PyTuple_Pack', I64(2), source, snapshot)
+                self.call('Py_DecRef', snapshot)
+                self.checked(entry)
                 status = self.call('PyDict_SetItem', cache, key, entry)
                 self.call('Py_DecRef', entry)
                 self.check_error(b.icmp_signed('<', status, I32(0)))
                 first_block = b.block
             with retry:
+                self.call('Py_DecRef', key)
                 saved = self.call('PyTuple_GetItem', pair, I64(1))
                 retry_block = b.block
         result = b.phi(PTR)
@@ -175,7 +197,7 @@ class EncodeEmitter(ScanEmitter):
         result.add_incoming(saved, retry_block)
         return result
 
-    def input_length(self, op, index):
+    def input_length(self, op: ExprOp, index: int) -> ir.Value:
         site = self.plan.fields[index]
         source = self.input_value(site, self.field_input(site))
         if op == ExprOp.INPUT_COUNT:
@@ -185,7 +207,7 @@ class EncodeEmitter(ScanEmitter):
         self.check_error(self.b.icmp_signed('<', size, I64(0)))
         return size
 
-    def prepare_items(self, low, high):
+    def prepare_items(self, low: ir.Value, high: ir.Value) -> ir.Value:
         cell = self.get(CUR)
         items = self.sequence(self.get_input(cell))
         length = self.call('PyTuple_Size', items)
@@ -194,15 +216,13 @@ class EncodeEmitter(ScanEmitter):
         self.set_input(cell, items)
         return length
 
-    def expr(self, expr, missing='error'):
+    def expr(self, expr: int | Expr, missing: str = 'error') -> ir.Value:
         if not isinstance(expr, Expr) or expr._op != ExprOp.INPUT_HINT:
             return super().expr(expr, missing)
         b = self.b
         cell = self.read(self.base, HEADER + expr._args[0])
         source = self.get_input(cell)
-        kind = self.checked(self.call('PyObject_Type', source))
-        exact = b.icmp_unsigned('==', kind, self.ref(int))
-        self.call('Py_DecRef', kind)
+        exact, = self.exact_types(source, int)
         before = b.block
         with b.if_then(exact):
             # Outside uint64 the original assignment always rejects the input.
@@ -214,7 +234,7 @@ class EncodeEmitter(ScanEmitter):
         result.add_incoming(number, converted)
         return result
 
-    def ensure_span(self, pos, width, wire):
+    def ensure_span(self, pos: ir.Value, width: ir.Value, wire: Wire) -> ir.Value:
         """Grow the output before writing. Capacity survives a retry."""
         b = self.b
         end = b.add(pos, width)
@@ -236,33 +256,7 @@ class EncodeEmitter(ScanEmitter):
                 b.call(clear, [dest, I8(0), b.shl(b.sub(needed, used), I64(3)), I1(0)])
         return end
 
-    def write_bits(self, start, width, number):
-        b = self.b
-        data = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
-        end = b.add(start, width)
-        before = b.block
-        test, write, done = self.block('bits'), self.block('write'), self.block('written')
-        b.branch(test)
-        b.position_at_end(test)
-        at = b.phi(I64)
-        at.add_incoming(start, before)
-        b.cbranch(b.icmp_unsigned('<', at, end), write, done)
-        b.position_at_end(write)
-        ptr = b.gep(data, [b.lshr(at, I64(3))])
-        offset = b.and_(at, I64(7))
-        shift = b.trunc(b.sub(I64(7), offset), I8)
-        mask = b.shl(I8(1), shift)
-        old = b.load(ptr)
-        index = b.sub(b.sub(end, at), I64(1))
-        bit = b.and_(b.lshr(number, b.and_(index, I64(63))), I64(1))
-        bit = b.select(b.icmp_unsigned('<', index, I64(64)), bit, I64(0))
-        out = b.or_(b.and_(old, b.not_(mask)), b.shl(b.trunc(bit, I8), shift))
-        b.store(out, ptr)
-        at.add_incoming(b.add(at, I64(1)), write)
-        b.branch(test)
-        b.position_at_end(done)
-
-    def unsigned(self, source, width):
+    def unsigned(self, source: ir.Value, width: int | None) -> ir.Value:
         b = self.b
         self.require(self.instance(source, int))
         number = self.call('PyLong_AsUnsignedLongLong', source)
@@ -277,7 +271,7 @@ class EncodeEmitter(ScanEmitter):
             self.require(b.icmp_unsigned('<', number, I64(1 << width)))
         return number
 
-    def assigned(self, cell, wire, expr):
+    def assigned(self, cell: ir.Value, wire: Wire, expr: Expr) -> ir.Value:
         b = self.b
         # A bare absent result does not fit the destination. Arithmetic inside
         # the expression still demands numeric operands and raises on absence.
@@ -289,8 +283,9 @@ class EncodeEmitter(ScanEmitter):
             self.require(b.icmp_unsigned('==', supplied, number))
         return number
 
-    def assign(self, op):
+    def assign(self, op: Op) -> None:
         site, wire = op.site, op.wire
+        assert site is not None and wire is not None
         target, source = op.inputs
         # The preceding SET usually produced this exact slot in the same block.
         if (
@@ -319,7 +314,7 @@ class EncodeEmitter(ScanEmitter):
         self.write(cell, VALUE, number)
         self.last_value = target, cell, number
 
-    def unpack_input(self, cell, wire):
+    def unpack_input(self, cell: ir.Value, wire: Wire) -> ir.Value:
         b = self.b
         source = self.get_input(cell)
         if wire.type is WireType.EMPTY:
@@ -335,9 +330,10 @@ class EncodeEmitter(ScanEmitter):
         missing = b.icmp_unsigned('==', source, self.ref(MISSING))
         return self.unsigned(b.select(missing, self.ref(0), source), None)
 
-    def store_buffer(self, op, cell, number):
+    def store_buffer(self, op: Op, cell: ir.Value, number: ir.Value) -> None:
         b = self.b
         wire = op.wire
+        assert wire is not None
         size = number if wire.type is WireType.BYTES else None
         start, end = self.span(op, op.inputs[0], size)
         if wire.type is WireType.BYTES:
@@ -348,9 +344,10 @@ class EncodeEmitter(ScanEmitter):
                 copy = self.compiler.module.declare_intrinsic('llvm.memcpy', [PTR, PTR, I64])
                 b.call(copy, [dest, src, number, I1(0)])
             return
-        width = b.sub(end, start)
         if wire.type in (WireType.PADDING, WireType.ALIGN):
+            width = b.sub(end, start)
             limit = b.shl(I64(1), b.and_(width, I64(63)))
             fits = b.icmp_unsigned('<', number, limit)
             self.require(b.or_(b.icmp_unsigned('>=', width, I64(64)), fits))
-        self.write_bits(start, width, self.byte_order(wire, number))
+        data = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
+        transfer(b, data, start, end, wire, number)

@@ -1,13 +1,17 @@
 """Schedule writes and assertions on the field properties they consume."""
 
+from __future__ import annotations
+
 from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 
-from .dependencies import Attr, Ref, reference, references
-from .expr import Expr, ExprOp, rewrite
-from .ir import Role, Site, Wire, WireType
-from .nodes import BytesNode, ChoiceNode, RepeatNode
+from ..analysis.binding import ExprInfo, StructAnalysis
+from ..analysis.domain import ResultType
+from ..analysis.expressions import Attr, Ref, reference, references
+from ..expr import Expr, ExprOp, rewrite
+from .model import Role, Site, Wire
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,16 +20,16 @@ class Patch:
     source: Expr
     wire: Wire
     branch: int | None
-    origin: str
+    origin: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class Check:
     expr: Expr
-    origin: str
+    origin: str | None
 
 
-def only_selected(target, branch, expr):
+def only_selected(target: Expr, branch: int | None, expr: Expr) -> Expr:
     if branch is None:
         return expr
     inactive = Expr(ExprOp.BRANCHOF, (target,)) != branch
@@ -35,21 +39,26 @@ def only_selected(target, branch, expr):
 class Assignments:
     """One queue per Struct. A ready action emits IR once, executed on each retry."""
 
-    def __init__(self, analysis, encoding):
+    def __init__(self, analysis: StructAnalysis, encoding: bool) -> None:
         self.analysis = analysis
-        self.fields = analysis.fields
         self.encoding = encoding
-        self.available = set()
-        self.waiting = defaultdict(list)
-        self.actions = []
-        self.ready = []
+        self.available: set[Ref] = set()
+        self.waiting: defaultdict[Ref, list[int]] = defaultdict(list)
+        self.actions: list[tuple[Patch | Check, dict[Ref, None]]] = []
+        self.ready: list[tuple[int, Patch | Check]] = []
         # Only outstanding writes are indexed here, by field and direct branch.
-        self.patches = defaultdict(dict)
+        self.patches: defaultdict[int, dict[int | None, int]] = defaultdict(dict)
 
-    def missing(self, refs):
+    def missing(self, refs: Iterable[Ref]) -> dict[Ref, None]:
         return {ref: None for ref in refs if ref not in self.available}
 
-    def require_value(self, index, consumer=None, *, needed=None):
+    def require_value(
+        self,
+        index: int,
+        consumer: Ref | None = None,
+        *,
+        needed: dict[int, None] | None = None,
+    ) -> None:
         if Ref(index, Attr.VALUE) not in self.available:
             if needed is not None:
                 needed[index] = None
@@ -57,12 +66,12 @@ class Assignments:
             path = self.dependency_path(index, consumer)
             raise ValueError(f'layout needs a value before its assignment is ready: {path}')
 
-    def dependency_path(self, index, consumer=None):
+    def dependency_path(self, index: int, consumer: Ref | None = None) -> str:
         ref = Ref(index, Attr.VALUE)
         path = []
         seen = set()
         while True:
-            name = self.fields[ref.index].name
+            name = self.analysis.names[ref.index]
             path.append(f'{name}.{ref.attr.value}')
             if ref.attr is not Attr.VALUE or ref.index in seen or ref.index not in self.patches:
                 break
@@ -84,11 +93,23 @@ class Assignments:
         if self.waiting:
             raise ValueError('unresolved assignment dependencies')
 
-    def comparison(self, target, expected, branch, origin):
-        field = self.analysis.field(target.name)
+    def comparison(
+        self,
+        target: Site,
+        expected: Expr,
+        branch: int | None,
+        origin: str | None,
+    ) -> Check:
+        field = self.analysis.field(target.index)
         return Check(only_selected(field, branch, field == expected), origin)
 
-    def prepare(self, node, path, info, origin):
+    def prepare(
+        self,
+        wire: Wire,
+        path: Sequence[Site],
+        info: ExprInfo,
+        origin: str | None,
+    ) -> Expr | None:
         """Schedule a single assigned SET or compare a value read from the wire."""
         target = path[0]
         if any(ref.index == target.index for ref in info.refs):
@@ -96,7 +117,7 @@ class Assignments:
 
         expr = info.expr
         missing = self.missing(info.refs)
-        if not node.signed:
+        if not wire.signed:
             folded = info.simplified(target.index)
             if folded is not expr:
                 deps = self.missing(references(folded))
@@ -122,11 +143,10 @@ class Assignments:
             self.enqueue(self.comparison(target, expr, branch, origin), missing)
             return None if early is None else Expr(ExprOp.ASSIGNED, (early,))
 
-        wire = Wire(WireType.INTEGER, node.bits, node.signed, node.endian)
         self.enqueue(Patch(target, Expr(ExprOp.ASSIGNED, (expr,)), wire, branch, origin), missing)
         return None
 
-    def enqueue(self, action, missing):
+    def enqueue(self, action: Patch | Check, missing: dict[Ref, None]) -> None:
         order = len(self.actions)
         self.actions.append((action, missing))
         if isinstance(action, Patch):
@@ -134,7 +154,7 @@ class Assignments:
         for ref in missing:
             self.waiting[ref].append(order)
 
-    def awaits_patch(self, path):
+    def awaits_patch(self, path: Sequence[Site]) -> bool:
         if not path or path[0].index not in self.patches:
             return False
         if len(path) == 1:
@@ -145,7 +165,13 @@ class Assignments:
             and path[-1].index in self.patches[path[0].index]
         )
 
-    def defer_check(self, info, expr, path, origin):
+    def defer_check(
+        self,
+        info: ExprInfo,
+        expr: Expr,
+        path: Sequence[Site],
+        origin: str | None,
+    ) -> bool:
         """Promote a check only if its active candidate has a stable record."""
         pending_value = ExprOp.VALUE in info.context and self.awaits_patch(path)
         if not pending_value and not self.missing(info.refs):
@@ -160,7 +186,7 @@ class Assignments:
                 or (len(path) == 2 and path[-1].role is not Role.BRANCH)
             ):
                 raise ValueError('deferred assertion cannot leave this candidate scope')
-            field = self.analysis.field(target.name)
+            field = self.analysis.field(target.index)
             expr = rewrite(expr, lambda term: field if term._op == ExprOp.VALUE else None)
             if len(path) == 2:
                 expr = only_selected(field, path[-1].index, expr)
@@ -174,17 +200,18 @@ class Assignments:
         self.enqueue(Check(expr, origin), self.missing(references(expr)))
         return True
 
-    def input_measure(self, ref):
-        node = self.fields[ref.index].node
-        return ref.attr is Attr.COUNT or (ref.attr is Attr.SIZE and isinstance(node, BytesNode))
+    def input_measure(self, ref: Ref) -> bool:
+        return ref.attr is Attr.COUNT or (
+            ref.attr is Attr.SIZE and self.analysis.result_type(ref.index) is ResultType.BYTES
+        )
 
-    def from_input(self, expr, missing):
+    def from_input(self, expr: Expr, missing: dict[Ref, None]) -> Expr | None:
         # These measurements are available from the payload itself. An optional
         # supplied value for the assignment target never makes it ready.
         if not all(self.input_measure(ref) for ref in missing):
             return None
 
-        def shortcut(term):
+        def shortcut(term: Expr) -> Expr | None:
             ref = reference(term)
             if ref not in missing:
                 return None
@@ -196,7 +223,7 @@ class Assignments:
 
         return rewrite(expr, shortcut)
 
-    def publish(self, index, attr):
+    def publish(self, index: int, attr: Attr) -> None:
         ref = Ref(index, attr)
         self.available.add(ref)
         for order in self.waiting.pop(ref, ()):
@@ -205,7 +232,7 @@ class Assignments:
             if not missing:
                 heappush(self.ready, (order, action))
 
-    def demand(self, required, consumer):
+    def demand(self, required: Collection[int], consumer: Ref) -> Iterator[Patch | Check]:
         """An extent now needs a pending value. Try payload measurements only.
 
         Keep the original action waiting as a check against the wire result.
@@ -219,7 +246,7 @@ class Assignments:
         for index in required:
             self.require_value(index, consumer)
 
-    def request_inputs(self, required):
+    def request_inputs(self, required: Collection[int]) -> None:
         visited = set()
         stack = list(required)
         while stack:
@@ -229,6 +256,7 @@ class Assignments:
             visited.add(index)
             for order in self.patches.get(index, {}).values():
                 patch, missing = self.actions[order]
+                assert isinstance(patch, Patch)
                 early = self.from_input(patch.source, missing)
                 if early is None:
                     stack.extend(ref.index for ref in missing if ref.attr is Attr.VALUE)
@@ -239,22 +267,22 @@ class Assignments:
                 self.actions[order] = check, missing
                 heappush(self.ready, (order, replace(patch, source=early)))
 
-    def resolve(self, current):
+    def resolve(self, current: Site) -> Iterator[Patch | Check]:
         # The active field has its final extent, even if its slot is reserved.
         index = current.index
-        node = self.fields[index].node
+        result = self.analysis.result_type(index)
         self.publish(index, Attr.SIZE)
-        if isinstance(node, RepeatNode):
+        if result is ResultType.LIST:
             self.publish(index, Attr.COUNT)
-        if isinstance(node, ChoiceNode):
+        elif result is ResultType.CHOICE:
             self.publish(index, Attr.BRANCH)
         if index not in self.patches:
             self.publish(index, Attr.VALUE)
         yield from self.drain()
 
-    def drain(self):
+    def drain(self) -> Iterator[Patch | Check]:
         while self.ready:
-            order, action = heappop(self.ready)
+            _, action = heappop(self.ready)
             if isinstance(action, Patch):
                 index = action.target.index
                 del self.patches[index][action.branch]

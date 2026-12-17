@@ -1,5 +1,7 @@
 """Run with uv run python examples/search.py. The hex vectors are independent of the encoder."""
 
+from collections.abc import Iterable
+
 from structjit import (
     MANY,
     Align,
@@ -33,10 +35,12 @@ class Filtered(Struct):
 
 
 class Child(Struct):
+    number: int
     fields = ['number' / UInt8 | UInt16]
 
 
 class Parent(Struct):
+    child: Child
     fields = ['child' / Child, 'end' / UInt8 << 255]
 
 
@@ -106,7 +110,7 @@ class Matrix(Struct):
     ]
 
 
-def show(cls, *vectors, invalid=()):
+def show(cls: type[Struct], *vectors: str, invalid: Iterable[str] = ()) -> None:
     print(f'\n{cls.tree()}')
     for wire in vectors:
         raw = bytes.fromhex(wire)

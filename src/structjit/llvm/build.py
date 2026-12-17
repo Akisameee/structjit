@@ -1,13 +1,16 @@
 """Construct Python objects from the successful path through the result buffer."""
 
+from llvmlite import ir
+
 from ..ir import ResultType
+from ..nodes import StructNode
 from .emitter import DATA, END, FIRST_ITEM, HEADER, I32, I64, NULL, PTR, START, TAG, VALUE, Emitter
 
 
 class BuildEmitter(Emitter):
     """Box only the selected prefix. Each node returns one owned reference."""
 
-    def emit(self, root):
+    def emit(self, root: StructNode) -> None:
         b = self.b
         _, base, self.refs = self.fn.args
         obj = self.call('PyType_GenericAlloc', self.ref(root), I64(0))
@@ -37,14 +40,14 @@ class BuildEmitter(Emitter):
         self.call('Py_DecRef', obj)
         b.ret(NULL)
 
-    def check(self, obj, error):
+    def check(self, obj: ir.Value, error: ir.Block) -> None:
         with self.b.if_then(self.b.icmp_unsigned('==', obj, NULL), likely=False):
             self.b.branch(error)
 
-    def box(self, site_id, cell, error):
+    def box(self, site_id: int, cell: ir.Value, error: ir.Block) -> ir.Value:
         b = self.b
         result = self.plan.results[site_id]
-        if result.type is ResultType.STRUCT:
+        if result.target is not None:
             target = self.compiler.layout.child(self.root, result.target)
             return b.call(self.compiler.builders[target], [self.ctx, cell, self.refs])
         if result.type is ResultType.NONE:

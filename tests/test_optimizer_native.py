@@ -1,7 +1,4 @@
 from itertools import product
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 
 from structjit import (
     MANY,
@@ -18,34 +15,15 @@ from structjit import (
     this,
     value,
 )
-from structjit.llvm.cache import Layout
-from structjit.llvm.compiler import Compiler
-from structjit.llvm.emitter import API, ENCODE_API
-from structjit.llvm.jit import NativeModule
+from tests.support import CodecTestCase
 
 
-class NativeOptimizerTests(TestCase):
-    def setUp(self):
-        cache = TemporaryDirectory()
-        self.addCleanup(cache.cleanup)
-        self.path = Path(cache.name)
-
-    def native(self, cls, optimized, encoding=False):
-        layout = Layout(cls, encoding, optimize=optimized)
-        symbols = API | ENCODE_API if encoding else API
-        return NativeModule(layout, symbols, self.path, Compiler)
-
+class NativeOptimizerTests(CodecTestCase):
     def compare(self, cls, inputs):
-        before = self.native(cls, False).function('decode')
-        after = self.native(cls, True).function('decode')
-        for data in inputs:
-            try:
-                expected = before(data)
-            except (DecodeError, TypeError, OverflowError, NotImplementedError, IndexError) as exc:
-                with self.assertRaises(type(exc), msg=(cls.__name__, data)):
-                    after(data)
-            else:
-                self.assertEqual(repr(after(data)), repr(expected), (cls.__name__, data))
+        self.compare_decoders(
+            self.native(cls, False).function('decode'), self.native(cls, True).function('decode'),
+            inputs, errors=(DecodeError, TypeError, OverflowError, NotImplementedError, IndexError),
+        )
 
     def test_differential_repeat_bounds_and_ambiguous_results(self):
         for node in [

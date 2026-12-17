@@ -1,6 +1,6 @@
 # 搜索 IR 的设计与实现
 
-[构图模块](../src/structjit/lower.py) 根据 `Struct.fields` 构建搜索图，[Python 执行器](implementation.md) 直接遍历图，[LLVM 编解码器](llvm-search.md) 先优化图的副本，再翻译为机器码。声明层只负责描述报文。旧版 `next()` 已移除，仍覆盖该方法的扩展在构图时会收到 `NotImplementedError`。
+[构图模块](../src/structjit/ir/lower.py) 根据 `Struct.fields` 构建搜索图，[Python 执行器](implementation.md) 直接遍历图，[LLVM 编解码器](llvm-search.md) 先优化图的副本，再翻译为机器码。声明层只负责描述报文。旧版 `next()` 已移除，仍覆盖该方法的扩展在构图时会收到 `NotImplementedError`。
 
 **每个 Struct 按编码、解码方向分别生成一张图。** 当前采用方案 A。Choice 和 Repeat 在当前图内展开，嵌套 Struct 由独立子图执行。已经实现了有序边、检查点、子图恢复和前序字段引用绑定。显式赋值按依赖安排测量、写入和回填。定长融合仍在设计中。
 
@@ -22,7 +22,7 @@ assert raw == bytes.fromhex('02 01 00 02')
 assert Frame.decode(raw).items == [1, 2]
 ```
 
-在同一个 Python 会话中可以分别查看两个方向的图。`B` 后的数字是当前图的块编号，`@` 后的数字标记声明出现的位置。图按类和方向缓存，更换字段元组后再次构图会刷新缓存。已编译的原生函数仍使用编译时的布局。
+在同一个 Python 会话中可以分别查看两个方向的图。`B` 后的数字是当前图的块编号，`@` 后的数字标记声明出现的位置。图按类和方向缓存。类定义完成后布局被冻结，变更布局需要定义新的子类。
 
 ```python
 from structjit.ir import graph
@@ -42,15 +42,15 @@ print(graph(Frame, encoding=True))
 
 ## 图的最小结构
 
-[ir.py](../src/structjit/ir.py) 定义执行器使用的数据。[lower.py](../src/structjit/lower.py) 读取声明并生成图。每个块顺序执行零到多条操作，然后检查有序出边。
+[model.py](../src/structjit/ir/model.py) 定义执行器使用的数据。[lower.py](../src/structjit/ir/lower.py) 读取声明并生成图。每个块顺序执行零到多条操作，然后检查有序出边。
 
 ```text
-Graph(name, encoding, blocks, fields, results, children, entry=0)
+Graph(name, encoding, blocks, fields, children, constraints, loop_limits, entry=0)
 Block(ops, edges)
 Site(id, role, index, name, default_type)
-Op(type, site, inputs, wire)
-Edge(target, guard=None, commit=False)
-Result(type, parts, target, scalar)
+Op(type, site, inputs, wire, origin)
+Edge(target, guard=None, commit=False, origin=None)
+Result(type, parts, target)
 ```
 
 | 成员 | 含义 |
@@ -269,7 +269,7 @@ Tail 的循环先把 `ff` 也读进列表。继续读第四项失败后，恢复
 
 ## 构图后的约束优化
 
-[optimizer](../src/structjit/optimizer/) 在构图完成后运行。LLVM 的 Layout 收集所有可达图，改写结束后再计算缓存指纹。原始图保持不变，Python 参考执行器继续使用原图。每张图都携带编解码共用的 `Graph.constraints`。优化器通过它获取声明信息，只需要在 IR 中定位循环初始化和候选交付位置。
+[optimizer](../src/structjit/optimizer.py) 在构图完成后运行。LLVM 的 Layout 收集所有可达图，改写结束后再计算缓存指纹。原始图保持不变，Python 参考执行器继续使用原图。每张图都携带编解码共用的 `Graph.constraints`。优化器调用 `Graph.constraints.solve()` 获取范围。每个 Repeat 独立推导次数上下限、入口检查和每个元素完成后的检查。改写时用 `(INIT, 循环编号)` 和 `(LEAVE, 元素编号)` 定位检查，用块编号和操作下标替换操作数。
 
 ```python
 from structjit import MANY, Bytes, Struct, UInt8, UInt16, this
@@ -293,11 +293,11 @@ print(optimize(raw))
 
 ### 区间和双向传播
 
-[声明分析器](../src/structjit/analysis.py) 在绑定字段时记录赋值、布局和检查。结果槽编号与分析时的前序遍历一致。`Graph.results` 和 `Graph.shapes` 直接引用共享摘要中的表。摘要只包含已绑定的表达式、结构信息和直接子结构摘要，不保留声明节点、类对象或默认工厂。
+[声明分析器](../src/structjit/analysis/binding.py) 在绑定字段时记录赋值、布局和检查。分析时为每个声明位置分配一次结果槽编号。两个方向的构图器都从 `field_sites` 取得字段编号，从父槽的 `Result.parts` 取得分支和循环元素编号。独立 Assert 不占槽。`Graph.results` 和 `Graph.shapes` 直接引用共享摘要中的表。摘要只包含已绑定的表达式、结构信息和直接子结构摘要，不保留声明节点、类对象或默认工厂。
 
-[约束求解](../src/structjit/constraints.py) 分两个阶段进行。构图前按依赖传播可安全使用的公式，为回填和布局调度服务。首次调用 `analyze(graph)` 或 `optimize(graph)` 时，按子结构先于父结构的顺序进行双向区间传播。两种方向的图共享这次求解的 `Facts`。普通 Python 编解码和关闭优化的 LLVM 路径均可跳过双向求解。
+[约束求解](../src/structjit/analysis/constraints.py) 分两个阶段进行。构图前按依赖传播可安全使用的公式，为回填和布局调度服务。首次调用 `analyze(graph)` 或 `optimize(graph)` 时，按子结构先于父结构的顺序进行双向区间传播。求解器沿用声明阶段的 `Shape`，当子项的范围变化时才重新计算外层 Choice 或 Repeat 的范围。两个方向的图共享这次求解的 `Facts`。普通 Python 编解码和关闭优化的 LLVM 路径均可跳过双向求解。
 
-字段的值、起点、终点、位长和元素数分别使用非负整数区间，未知上界为正无穷。[Solver](../src/structjit/domain.py) 用区间交集收紧加法、乘法、等式和不等式的各个操作数。达到迭代预算就保留当前保守范围。`feasible=False` 表示已经证明矛盾，`True` 仅表示尚未发现矛盾。未支持的表达式继续由执行器求值。
+字段的值、起点、终点、位长和元素数分别使用非负整数区间，未知上界为正无穷。[Solver](../src/structjit/analysis/domain.py) 用区间交集收紧加法、乘法、等式和不等式的各个操作数。达到迭代预算就保留当前保守范围。`feasible=False` 表示已经证明矛盾，`True` 仅表示尚未发现矛盾。未支持的表达式继续由执行器求值。
 
 - 相邻字段共享起点和终点。结构的总长限制可以反向限定中间字段和前序计数。例如首尾各占 8 位，中间是 `UInt16 * this.n`，结构最多 22 字节，得到 `0 <= n <= 10`。
 - Choice 取分支长度的区间包络。不同迭代可以选择不同宽度，列表总位长介于次数乘以最小、最大元素宽度之间。分支或元素内部的断言不会直接约束整个结构。
@@ -308,7 +308,7 @@ print(optimize(raw))
 
 ### 改写与限制
 
-[rewrite.py](../src/structjit/optimizer/rewrite.py) 保留原有断言和有序出边。`Measure.bounds` 描述可能范围，`Measure.formula` 单独保存可替换的表达式或常量。直接等值检查 `UInt8 == 3` 成功后，后续 Bytes 和 INIT 可以使用常量 3。将 `Assert(this.n == 3)` 放在读取载荷之后，求解器同样得到单点区间，但读取时仍使用 `this.n`。由未来约束推得的值域只能用于提前拒绝不可能完成的路径，不能替换原本需要验证的输入。
+[optimizer.py](../src/structjit/optimizer.py) 保留原有断言和有序出边。`Measure.bounds` 描述可能范围，`Measure.formula` 单独保存可替换的表达式或常量。直接等值检查 `UInt8 == 3` 成功后，后续 Bytes 和 INIT 可以使用常量 3。将 `Assert(this.n == 3)` 放在读取载荷之后，求解器同样得到单点区间，但读取时仍使用 `this.n`。由未来约束推得的值域只能用于提前拒绝不可能完成的路径，不能替换原本需要验证的输入。
 
 解码时，对可安全提前检查的图，在字段交付后插入必要的值域条件。在示例中，`n` 以字节为单位，元素宽度为 16 位。原来的无界循环改为上下限均为 `this.n // 2` 的循环，并在进入循环体之前检查 `this.n % 2 == 0`。对于变宽元素，设已消费 s 位、已完成 i 个元素、允许的次数范围为 [L,H]，元素宽度为 [a,b]。精确长度为 N 位时，继续搜索至少要求下列条件成立。
 
@@ -327,7 +327,7 @@ s + (L - i) × a <= N
 
 ## 依赖调度
 
-[dependencies.py](../src/structjit/dependencies.py) 定义编译期的 `Ref(index, attr)`。每个 Struct 有自己的索引，index 是本层 Graph.fields 的下标。分支和元素另有 Site 编号。属性区分输入、逻辑值、起点、位长、重复次数和分支编号。相同的 Ref 在不同调用或重试中可以有不同的运行时值。
+[expressions.py](../src/structjit/analysis/expressions.py) 定义编译期的 `Ref(index, attr)`。每个 Struct 有自己的索引，index 是本层 Graph.fields 的下标。分支和元素另有 Site 编号。属性区分输入、逻辑值、起点、位长、重复次数和分支编号。相同的 Ref 在不同调用或重试中可以有不同的运行时值。
 
 `Expr` 保留运算。对 `this.a + this.b` 提取两个 VALUE 依赖，对 `sizeof(this.a)` 只提取 SIZE 依赖。输入可以用于一致性检查，不能单独发布赋值目标的 VALUE。`SET` 保持原有目标和来源，`buffer` 仍描述实际读写区间。依赖表只在 Python 构图和优化时使用。
 
@@ -371,7 +371,7 @@ s + (L - i) × a <= N
 
 ### 3. 依赖可以决定插入哪些操作
 
-[赋值规划](../src/structjit/assignment.py) 在构图时处理显式 `<<`，不从相等断言猜测用户要写入的值。所有输入共用同一张编码图，显式传值需要一致性检查，也能在满足条件时帮助剪枝。解码始终读取实际值，等右侧表达式所需的最后一个字段产生候选时再验证。
+[赋值规划](../src/structjit/ir/assignment.py) 在构图时处理显式 `<<`，不从相等断言猜测用户要写入的值。所有输入共用同一张编码图，显式传值需要一致性检查，也能在满足条件时帮助剪枝。解码始终读取实际值，等右侧表达式所需的最后一个字段产生候选时再验证。
 
 - 常量可以复用缺失输入的取值机制，并额外生成相等检查。普通 `default=` 不生成检查。
 - 前序字段和可从输入求出的字节串长度、重复元素数可以直接用于整数 SET。提前求出的值仍会对实际候选进行校验。
@@ -437,16 +437,16 @@ SET buffer(offset(this.a), 8) ← value @a
 | `Patch` | 写入表达式需要的属性 | 生成两条 SET。该字段所有可能分支的写入都安排好后，发布 VALUE |
 | `Check` | 当前路径上表达式需要的属性 | 在成功边上检查条件，失败时回溯 |
 
-直接写入的字段在候选完成时发布 VALUE。布局、后续赋值和断言都通过同一属性使用它。分支的回填只影响本分支的候选检查，汇合后的读取才需要等所有分支。调度器不再维护“已提前写入但尚未校验”的字段集合。
+调度器使用字段索引和结果类型判断哪些属性就绪。列表发布 COUNT，选择发布 BRANCH。整数预留时的 ADVANCE 与后续回填的 SET 共享同一个 Wire。直接写入的字段在候选完成时发布 VALUE。布局、后续赋值和断言都通过同一属性使用它。分支的回填只影响本分支的候选检查，汇合后的读取才需要等所有分支。调度器不再维护“已提前写入但尚未校验”的字段集合。
 
 具名字段上的 `value` 延迟后改读该字段的记录。直接分支的检查加上 `branchof(this.x) != 分支编号` 作为短路条件，可缺席节点通过 `absent(value)` 跳过未激活的检查。这个判断只读取候选是否缺席，嵌套的 Choice 和字节串也能使用。外层回溯后会在新路径上重新判断。需要保留原游标、元素下标、重复元素或更深分支现场的检查暂时只允许原地执行。
 
 ### 6. 构图前的静态推导
 
-[声明分析器](../src/structjit/analysis.py) 在首次构图时为每个 Struct 生成一份 `StructAnalysis`，供编码和解码共用。声明冻结后，每个结构只保存直接子结构，按自底向上顺序使用子结构的总位宽。深度为 n 的单链只需要 n 条子结构引用。改变字段或长度限制时，定义一个新子类即可获得独立的分析结果。
+[声明分析器](../src/structjit/analysis/binding.py) 在首次构图时为每个 Struct 生成一份 `StructAnalysis`，供编码和解码共用。声明冻结后，每个结构只保存直接子结构，按自底向上顺序使用子结构的总位宽。深度为 n 的单链只需要 n 条子结构引用。改变字段或长度限制时，定义一个新子类即可获得独立的分析结果。
 
 - `ExprOp` 统一表达式操作符。`walk`、`rewrite` 和 `structural_key` 分别用于遍历、按子树替换和比较结构。`references` 按首次出现顺序收集依赖。例如 `sizeof(this.x)` 只依赖 x 的位长。
-- `ExprInfo` 按声明位置记录已绑定表达式、结果类型、引用、所需上下文和推导结果。同一表达式在不同结构、分支或重复层次可以有不同含义。构图器再按实际执行位置绑定游标、元素下标和候选记录。
+- 同一个 Struct 内复用同一表达式时，共享一份 `ExprInfo`，保存已绑定表达式、引用、上下文和推导结果。[ExprScope](../src/structjit/analysis/expressions.py) 仍逐处检查成员、下标和类型。构图器按实际执行位置绑定游标、元素下标和候选记录。
 - `Shape` 与 `Graph.results` 的编号一一对应。固定整数贡献位宽，等宽 Choice 保留共同宽度，Repeat 结合元素位宽和次数。若所有成功候选的结果相同，就把常量通知给直接使用它的字段，直到队列清空。图中只保存不可变的分析结果，优化和 LLVM 生成都无需遍历声明。
 - 后续布局要读取某个字段的值时，所有可能到达这里的路径都必须已经产生该值。单个分支或可能执行零次的循环体无法保证这一点。当前调度器不会推理不同条件之间的逻辑等价性。
 
@@ -477,7 +477,7 @@ class Frame(Struct):
 
 读到 count 后即可计算 `count * 2`，校验并写回 n。发布 n 的 VALUE 会唤醒 m 的回填，随后 body 就能使用 m。若显式输入的 n 或 m 与计算结果冲突，当前路径会在读取 body 和 words 之前失败。
 
-[共享算术推导](../src/structjit/domain.py) 处理有非负范围证明的加法、乘法和整字节换算。整除、取模和部分位运算也可推导范围，在结果确定且求值安全时折叠。除数为零或结果可能越界时保留原表达式。展开超过 32 个操作数时只保留区间，继续使用运行时测量。目标位宽在写入时检查，因而可以一次构图。仍然无法满足的布局依赖会报告字段路径。见[静态推导与延迟断言测试](../tests/test_static.py)。
+[共享算术推导](../src/structjit/analysis/domain.py) 处理有非负范围证明的加法、乘法和整字节换算。整除、取模和部分位运算也可推导范围，在结果确定且求值安全时折叠。除数为零或结果可能越界时保留原表达式。展开超过 32 个操作数时只保留区间，继续使用运行时测量。目标位宽在写入时检查，因而可以一次构图。仍然无法满足的布局依赖会报告字段路径。见[静态推导与延迟断言测试](../tests/test_static.py)。
 
 运行 `uv run --locked python benchmarks/scheduling.py` 可分别观察首次声明分析（Analyze）、含分析的首次编码构图（First）和双向构图（Both）、复用分析结果后的编码构图（Warm）、首次原生编译和热编码耗时。脚本还会测量 20、40、80 层嵌套结构的首次分析时间和直接子结构引用数量。构图前的推导由 Python 与 LLVM 共用，关闭后续图优化也会执行。比较这一步的开销时应在不同版本上运行同一个脚本。
 

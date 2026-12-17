@@ -1,10 +1,7 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
-
 from structjit import (
     MANY,
     OPTIONAL,
+    Align,
     Assert,
     Bytes,
     DecodeError,
@@ -21,25 +18,10 @@ from structjit import (
     value,
 )
 from structjit.ir import graph
-from structjit.llvm.cache import Layout
-from structjit.llvm.compiler import Compiler
-from structjit.llvm.emitter import API, ENCODE_API
-from structjit.llvm.jit import NativeModule
+from tests.support import CodecTestCase
 
 
-class StaticTests(TestCase):
-    def codecs(self, cls):
-        yield bytes, cls.decode
-        with TemporaryDirectory() as tmp:
-            for optimize in (False, True):
-                codecs = []
-                for encoding in (True, False):
-                    layout = Layout(cls, encoding, optimize=optimize)
-                    api = API | ENCODE_API if encoding else API
-                    module = NativeModule(layout, api, Path(tmp), Compiler)
-                    codecs.append(module.function('encode' if encoding else 'decode'))
-                yield codecs
-
+class StaticTests(CodecTestCase):
     def test_constants_propagate_without_backpatch(self):
         class Chain(Struct):
             fields = [
@@ -233,6 +215,28 @@ class StaticTests(TestCase):
             raw = bytes.fromhex('03 05 02 61 62')
             self.assertEqual(encode(Parent(x=5, child=Child(payload=b'ab'))), raw)
             self.assertEqual(decode(raw).n, 3)
+
+    def test_late_constant_restores_alignment_and_parent_size(self):
+        class Child(Struct):
+            fields = [
+                'n' / UInt8 << countof(this.items),
+                'data' / Bytes(this.n),
+                Align(4),
+                'items' / UInt8 * 1,
+            ]
+
+        class Parent(Struct):
+            fields = [
+                'size' / UInt8 << sizeof(this.child),
+                'prefix' / Bytes(this.size),
+                'child' / Child,
+            ]
+
+        raw = b'\x05abcde\x01A\x00\x00\x07'
+        obj = Parent(prefix=b'abcde', child=Child(data=b'A', items=[7]))
+        for encode, decode in self.codecs(Parent):
+            self.assertEqual(encode(obj), raw)
+            self.assertEqual(decode(raw).size, 5)
 
     def test_fixed_layout_operands_share_the_folded_size(self):
         class Frame(Struct):

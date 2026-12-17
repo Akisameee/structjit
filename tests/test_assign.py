@@ -1,7 +1,3 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
-
 from structjit import (
     MANY,
     OPTIONAL,
@@ -21,22 +17,14 @@ from structjit import (
     value,
 )
 from structjit.ir import graph
-from structjit.llvm import compile_decoder, compile_encoder
+from tests.support import CodecTestCase
 
 
-class Assignments(TestCase):
-    def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.tmp = Path(temp.name)
-
+class Assignments(CodecTestCase):
     def codecs(self, cls):
         yield bytes, cls.decode
         for _ in range(2):
-            yield (
-                compile_encoder(cls, directory=self.tmp).encode,
-                compile_decoder(cls, directory=self.tmp).decode,
-            )
+            yield self.compiled(cls)
 
     def test_default_assignment_and_comparison(self):
         self.assertEqual(UInt8 << 3, UInt8(assign=3))

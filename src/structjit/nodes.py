@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import InitVar, dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from .expr import MISSING, Expr, ExprOp, conjunction, structural_key, value
 
 if TYPE_CHECKING:
+    from .analysis.binding import StructAnalysis
     from .fields import Field
 
 
-def size(n, minimum=0):
+type Endian = Literal['big', 'little']
+type Repetition = int | Expr | Repeat | _Optional
+
+
+def size(n: int | Expr, minimum: int = 0) -> int | Expr:
     if isinstance(n, Expr):
         return n
     if type(n) is not int:
@@ -54,14 +60,14 @@ class Assert:
     expr: Expr | bool | int
     kind: str = 'match'
 
-    def __eq__(self, other):
+    def __eq__(self, other: object):
         return isinstance(other, Assert) and structural_key(self) == structural_key(other)
 
     def __hash__(self):
         return hash(structural_key(self))
 
 
-def bounds(min_len, max_len):
+def bounds(min_len: int | Expr | None, max_len: int | Expr | None) -> tuple[Assert, ...]:
     return tuple(
         Assert(size(limit), kind)
         for kind, limit in (('min_len', min_len), ('max_len', max_len))
@@ -78,7 +84,10 @@ _COMPARISONS = {
 class ComparisonMixin:
     __slots__ = ()
 
-    def _compare(self, key, other):
+    if TYPE_CHECKING:
+        def __call__(self, **options: Any) -> object: ...
+
+    def _compare(self, key: str, other: object):
         return self(**{key: other})
 
     def __bool__(self):
@@ -87,33 +96,33 @@ class ComparisonMixin:
     def __hash__(self):
         return hash(structural_key(self))
 
-    def __eq__(self, other):
+    def __eq__(self, other: object):
         if isinstance(other, (ComparisonMixin, Node)):
             return structural_key(self) == structural_key(other)
         return self._compare('eq', other)
 
-    def __ne__(self, other):
+    def __ne__(self, other: object):
         if isinstance(other, (ComparisonMixin, Node)):
             return structural_key(self) != structural_key(other)
         return self._compare('ne', other)
 
-    def __lt__(self, other):
+    def __lt__(self, other: object):
         return self._compare('lt', other)
 
-    def __le__(self, other):
+    def __le__(self, other: object):
         return self._compare('le', other)
 
-    def __gt__(self, other):
+    def __gt__(self, other: object):
         return self._compare('gt', other)
 
-    def __ge__(self, other):
+    def __ge__(self, other: object):
         return self._compare('ge', other)
 
 
 class _NodeMeta(type):
     """Apply declaration constraints after construction, just like node(match=...)."""
 
-    def __call__(cls, /, *args, **kwargs):
+    def __call__(cls, /, *args: object, **kwargs: object):
         constraints = {
             key: kwargs.pop(key)
             for key in tuple(kwargs)
@@ -140,22 +149,25 @@ class Node:
     """An operation shared by immutable node instances and Struct classes."""
 
     __slots__ = ()
-    assertions = ()
+    assertions: tuple[Assert, ...] = ()
     default = MISSING
-    default_factory = MISSING
+    default_factory: Callable[[], object] = MISSING
     assign = MISSING
 
     @property
     def has_default(self):
         return self.default is not MISSING or self.default_factory is not MISSING
 
-    def __lshift__(self, expression):
+    def __lshift__(self, expression: int | bytes | Expr):
         return self.constrain(assign=expression)
 
-    def constrain(self, **options):
+    if TYPE_CHECKING:
+        def __call__(self, **options: Any) -> object: ...
+
+    def constrain(self, **options: Any):
         return self(**options)
 
-    def __rtruediv__(self, name):
+    def __rtruediv__(self, name: str) -> Field:
         if not isinstance(name, str):
             return NotImplemented
         # Field imports node types to bind Struct declarations.
@@ -163,7 +175,7 @@ class Node:
 
         return Field(name, self)
 
-    def __or__(self, other):
+    def __or__(self, other: Node):
         if not isinstance(other, Node):
             return NotImplemented
         return ChoiceNode.make(self._branches() + other._branches())
@@ -171,27 +183,27 @@ class Node:
     def _branches(self):
         return ((None, self),)
 
-    def __matmul__(self, condition):
+    def __matmul__(self, condition: Expr | bool):
         return ChoiceNode.make(((condition, self),))
 
-    def __and__(self, condition):
+    def __and__(self, condition: Expr | bool):
         return self.constrain(match=condition)
 
-    def __mul__(self, count):
+    def __mul__(self, count: Repetition):
         if isinstance(count, _Optional):
             return ChoiceNode(((None, self), (None, EmptyNode())), optional=True)
         if not isinstance(count, Repeat):
             count = Repeat(count, count)
         return RepeatNode(self, count.minimum, count.maximum)
 
-    def __getitem__(self, limit):
+    def __getitem__(self, limit: int | Expr | slice):
         if not isinstance(limit, slice):
             limit = slice(limit, limit)
         if limit.step is not None:
             raise ValueError('byte bounds do not support a step')
         return self.constrain(min_len=limit.start, max_len=limit.stop)
 
-    def __add__(self, other):
+    def __add__(self, other: Node | Assert):
         if isinstance(other, Assert):
             return InlineNode(self._members() + (other,))
         if not isinstance(other, Node):
@@ -204,24 +216,37 @@ class Node:
 
 @dataclass(frozen=True, slots=True, eq=False, kw_only=True)
 class _ValueNode(Node, ComparisonMixin, metaclass=_NodeMeta):
+    if TYPE_CHECKING:
+        # _NodeMeta consumes these constructor arguments before the dataclass initializer.
+        when: InitVar[Expr | bool | None] = None
+        match: InitVar[Expr | bool | None] = None
+        min_len: InitVar[int | Expr | None] = None
+        max_len: InitVar[int | Expr | None] = None
+        eq: InitVar[object] = MISSING
+        ne: InitVar[object] = MISSING
+        lt: InitVar[object] = MISSING
+        le: InitVar[object] = MISSING
+        gt: InitVar[object] = MISSING
+        ge: InitVar[object] = MISSING
+
     assertions: tuple[Assert, ...] = ()
     default: object = MISSING
-    default_factory: object = MISSING
+    default_factory: Callable[[], object] = MISSING
     assign: object = MISSING
 
     def __call__(
         self,
         *,
-        when=None,
-        match=None,
-        min_len=None,
-        max_len=None,
-        default=MISSING,
-        default_factory=MISSING,
-        assign=MISSING,
-        **options,
+        when: Expr | bool | None = None,
+        match: Expr | bool | None = None,
+        min_len: int | Expr | None = None,
+        max_len: int | Expr | None = None,
+        default: object = MISSING,
+        default_factory: Callable[[], object] = MISSING,
+        assign: int | bytes | Expr = MISSING,
+        **options: Any,
     ):
-        changes = {}
+        changes: dict[str, Any] = {}
         checks = list(self.assertions)
         if match is not None:
             checks.append(Assert(match))
@@ -245,7 +270,7 @@ class _ValueNode(Node, ComparisonMixin, metaclass=_NodeMeta):
 @dataclass(frozen=True, slots=True, eq=False)
 class IntegerNode(_ValueNode):
     bits: int
-    endian: str = field(default='big', kw_only=True)
+    endian: Endian = field(default='big', kw_only=True)
     signed = False
 
     def __post_init__(self):
@@ -255,7 +280,7 @@ class IntegerNode(_ValueNode):
         if self.endian not in ('little', 'big'):
             raise ValueError('endian must be big or little')
 
-    def __call__(self, *, endian=MISSING, **options):
+    def __call__(self, *, endian: Endian = MISSING, **options: Any):
         node = self if endian is MISSING else replace(self, endian=endian)
         return _ValueNode.__call__(node, **options) if options else node
 
@@ -309,7 +334,7 @@ class ChoiceNode(_ValueNode):
     optional: bool = False
 
     @classmethod
-    def make(cls, branches):
+    def make(cls, branches: tuple[tuple[Expr | bool | None, Node], ...]) -> ChoiceNode:
         if branches[-1][0] is not None:
             branches += ((None, EmptyNode()),)
         return cls(branches)
@@ -322,14 +347,14 @@ class ChoiceNode(_ValueNode):
             return self.branches[:-1]
         return self.branches
 
-    def __matmul__(self, condition):
+    def __matmul__(self, condition: Expr | bool):
         branches = self._branches()
         if len(branches) == 1 and branches[0][0] is not None:
             guard, child = branches[0]
             return child @ conjunction(guard, condition)
         return super(ChoiceNode, self).__matmul__(condition)
 
-    def __call__(self, **options):
+    def __call__(self, **options: Any):
         # A guarded field keeps its guard even when further constrained.
         branches = self._branches()
         if len(branches) == 1 and branches[0][0] is not None:
@@ -351,17 +376,23 @@ class RepeatNode(_ValueNode):
 class StructNode(Node, type):
     """The structure class itself participates in node expressions."""
 
-    def __setattr__(cls, name, value):
+    if TYPE_CHECKING:
+        fields: tuple[Field | Assert, ...]
+        _bounds: tuple[Assert, ...]
+        _analysis: StructAnalysis | None
+
+    def __setattr__(cls, name: str, value: object) -> None:
         if name in ('fields', 'min_len', 'max_len') and '_bounds' in vars(cls):
             raise AttributeError(f'{cls.__name__}.{name} is frozen, declare a subclass')
         super().__setattr__(name, value)
 
-    def __delattr__(cls, name):
+    def __delattr__(cls, name: str) -> None:
         if name in ('fields', 'min_len', 'max_len'):
             raise AttributeError(f'{cls.__name__}.{name} is frozen, declare a subclass')
         super().__delattr__(name)
 
-    def constrain(cls, *, when=None, **options):
+    def constrain(cls, **options: Any):
+        when = options.pop('when', None)
         node = StructRefNode(cls)(**options) if options else cls
         return node if when is None else node @ when
 

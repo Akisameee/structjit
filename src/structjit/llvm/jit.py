@@ -1,15 +1,22 @@
 """One MCJIT module per layout. Cache relocatable objects, never process addresses."""
 
+from __future__ import annotations
+
 import ctypes as ct
 import sys
 import zlib
+from collections.abc import Callable, Iterable
 from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import llvmlite
 from llvmlite import binding as llvm
 
 from . import cache
+
+if TYPE_CHECKING:
+    from .compiler import Compiler
 
 llvm.initialize_native_target()
 llvm.initialize_native_asmprinter()
@@ -46,12 +53,12 @@ class NativeModule:
     def __init__(
         self,
         layout: cache.Layout,
-        symbols,
+        symbols: Iterable[str],
         directory: Path,
-        compiler_factory,
+        compiler_factory: Callable[[cache.Layout], Compiler],
         *,
         speed_level: int | None = 3,
-    ):
+    ) -> None:
         platform = PLATFORM if speed_level is None else (*PLATFORM, speed_level)
         self.fingerprint = layout.fingerprint(platform)
         name = 'StructEncode' if layout.encoding else 'StructSearch'

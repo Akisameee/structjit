@@ -1,6 +1,3 @@
-from tempfile import TemporaryDirectory
-from unittest import TestCase
-
 from structjit import (
     Assert,
     Bytes,
@@ -17,18 +14,10 @@ from structjit import (
 )
 from structjit.expr import Expr
 from structjit.ir import Op, OpType, graph
-from structjit.llvm import compile_decoder, compile_encoder
+from tests.support import CodecTestCase
 
 
-class SetTests(TestCase):
-    def codecs(self, cls):
-        yield bytes, cls.decode
-        with TemporaryDirectory() as tmp:
-            yield (
-                compile_encoder(cls, directory=tmp).encode,
-                compile_decoder(cls, directory=tmp).decode,
-            )
-
+class SetTests(CodecTestCase):
     def test_set_rejects_read_only_destinations(self):
         with self.assertRaisesRegex(TypeError, 'writable'):
             Op(OpType.SET, inputs=(pos, this.n))

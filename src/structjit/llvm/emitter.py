@@ -1,6 +1,16 @@
 """Shared LLVM types, CPython ABI declarations and result/stack storage."""
 
+from __future__ import annotations
+
+from types import EllipsisType
+from typing import TYPE_CHECKING
+
 from llvmlite import ir
+
+from ..nodes import StructNode
+
+if TYPE_CHECKING:
+    from .compiler import Compiler
 
 I1, I8, I32, I64 = (ir.IntType(n) for n in (1, 8, 32, 64))
 PTR = I8.as_pointer()
@@ -36,8 +46,7 @@ ENCODE_API = {
     'PyList_Size': (I64, PTR),
     'PyList_SetSlice': (I32, PTR, I64, I64, PTR),
     'PyTuple_Size': (I64, PTR),
-    'PyTuple_New': (PTR, I64),
-    'PyTuple_SetItem': (I32, PTR, I64, PTR),
+    'PyTuple_Pack': (PTR, I64, ...),
     'PySequence_Tuple': (PTR, PTR),
     'PyLong_AsUnsignedLongLong': (I64, PTR),
     'PyLong_FromVoidPtr': (PTR, PTR),
@@ -66,15 +75,22 @@ FIRST_ITEM = COUNT + 1
 FRAME = 5  # resume label, bit position, tape length, current cell, child stack floor
 
 
-def _index(n):
+def _index(n: int | ir.Value) -> ir.Value:
     return I64(n) if isinstance(n, int) else n
 
 
-def function(module, name, result, *args):
-    return ir.Function(module, ir.FunctionType(result, args), name=name)
+def function(
+    module: ir.Module,
+    name: str,
+    result: ir.Type,
+    *args: ir.Type | EllipsisType,
+) -> ir.Function:
+    variadic = bool(args) and args[-1] is ...
+    signature = ir.FunctionType(result, args[:-1] if variadic else args, var_arg=variadic)
+    return ir.Function(module, signature, name=name)
 
 
-def emit_reserve(module):
+def emit_reserve(module: ir.Module) -> ir.Function:
     """Append words to a per-call vector. Return the old length, or -1 on OOM."""
     fn = function(module, 'reserve', I64, VECTOR.as_pointer(), I64)
     vec, amount = fn.args
@@ -106,45 +122,53 @@ def emit_reserve(module):
 
 
 class Emitter:
-    def __init__(self, compiler, fn):
+    refs: ir.Value
+
+    def __init__(self, compiler: Compiler, fn: ir.Function) -> None:
         self.compiler = compiler
         self.fn = fn
         self.ctx = fn.args[0]
         self.b = ir.IRBuilder(self.block('entry'))
 
-    def block(self, name):
+    def block(self, name: str) -> ir.Block:
         return self.fn.append_basic_block(name)
 
-    def call(self, name, *args):
+    def call(self, name: str, *args: ir.Value) -> ir.Value:
         return self.b.call(self.compiler.module.get_global(name), args)
 
-    def ref(self, obj):
+    def ref(self, obj: object) -> ir.Value:
         return self.reference(self.compiler.layout.reference(obj))
 
-    def reference(self, key):
+    def reference(self, key: tuple) -> ir.Value:
         # Slot identity follows the source, even if two defaults are the same object.
         table = self.compiler.references
         idx = table.setdefault(key, len(table))
         return self.call('PyTuple_GetItem', self.refs, I64(idx))
 
-    def field_name(self, cls, index):
+    def field_name(self, cls: StructNode, index: int) -> ir.Value:
         return self.reference(('field', self.compiler.layout.ids[cls], index))
 
-    def ptr(self, *indices):
+    def ptr(self, *indices: int) -> ir.Value:
         return self.b.gep(self.ctx, [I32(0), *map(I32, indices)])
 
-    def get(self, *indices):
+    def get(self, *indices: int) -> ir.Value:
         return self.b.load(self.ptr(*indices))
 
-    def set(self, index, val):
+    def set(self, index: int, val: ir.Value) -> None:
         self.b.store(val, self.ptr(index))
 
-    def addr(self, cell, offset=0, vector=TAPE):
+    def addr(self, cell: ir.Value, offset: int | ir.Value = 0, vector: int = TAPE) -> ir.Value:
         base = self.get(vector, BUFFER)
         return self.b.gep(base, [self.b.add(cell, _index(offset))])
 
-    def read(self, cell, offset=0, vector=TAPE):
+    def read(self, cell: ir.Value, offset: int | ir.Value = 0, vector: int = TAPE) -> ir.Value:
         return self.b.load(self.addr(cell, offset, vector))
 
-    def write(self, cell, offset, val, vector=TAPE):
+    def write(
+        self,
+        cell: ir.Value,
+        offset: int | ir.Value,
+        val: ir.Value,
+        vector: int = TAPE,
+    ) -> None:
         self.b.store(val, self.addr(cell, offset, vector))

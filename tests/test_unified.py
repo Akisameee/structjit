@@ -3,14 +3,21 @@
 from unittest import TestCase
 
 from structjit import MANY, Assert, Bytes, Struct, UInt, UInt8, UInt16, sizeof, this
-from structjit.dependencies import Attr, Ref
-from structjit.domain import Interval, Measure, measure, number
+from structjit.analysis.expressions import Attr, Ref
+from structjit.analysis.domain import Interval, Measure, measure, number
 from structjit.expr import Expr, ExprOp
 from structjit.ir import graph
 from structjit.optimizer import analyze, optimize
 
 
 class UnifiedTests(TestCase):
+    def test_unbounded_aligned_size_stays_unbounded_in_bytes(self):
+        ref = Ref(0, Attr.SIZE)
+        field = Expr(ExprOp.FIELD, (0, 'data'))
+        size = Expr(ExprOp.SIZEOF, (field,))
+        bits = Measure(Interval(8), aligned=True)
+        self.assertEqual(measure(size, {ref: bits}).bounds, Interval(1))
+
     def test_exact_interval_is_not_a_replacement(self):
         key = Ref(0, Attr.VALUE)
         n = Expr(ExprOp.FIELD, (0, 'n'))
@@ -20,6 +27,15 @@ class UnifiedTests(TestCase):
                 self.assertIsNone(measure(expr, {key: inferred}).formula)
         self.assertEqual(measure(n + 2, {key: number(3)}).formula, 5)
         self.assertEqual(measure(n // 2, {key: number(3)}).formula, 1)
+
+    def test_unchanged_composites_reuse_the_declaration_width(self):
+        class Packet(Struct):
+            fields = ['xs' / (UInt8 | UInt16) * 2]
+
+        plan = graph(Packet)
+        facts = analyze(plan)
+        for shape, width in zip(plan.shapes, facts.widths, strict=True):
+            self.assertIs(shape.width, width)
 
     def test_only_checks_already_passed_can_supply_constants(self):
         class Early(Struct):

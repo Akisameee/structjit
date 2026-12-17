@@ -1,8 +1,16 @@
 """Symbolic expressions. Only a field's own assertion sees its candidate."""
 
+from __future__ import annotations
+
 import operator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields, is_dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING, Any, overload
+
+if TYPE_CHECKING:
+    from .nodes import BytesNode, IntegerNode, PaddingNode
+    from .python.search import _Context
 
 
 class ExprOp(StrEnum):
@@ -54,7 +62,7 @@ class ExprOp(StrEnum):
     GE = '>='
 
 
-MISSING = object()
+MISSING: Any = object()
 FIELD_REFS = (ExprOp.BRANCHOF, ExprOp.COUNTOF, ExprOp.SIZEOF, ExprOp.BITSIZEOF)
 COMPARISONS = (ExprOp.EQ, ExprOp.NE, ExprOp.LT, ExprOp.LE, ExprOp.GT, ExprOp.GE)
 BOOLEAN_OPS = (*COMPARISONS, ExprOp.AND, ExprOp.OR, ExprOp.MIN_LEN, ExprOp.MAX_LEN, ExprOp.ABSENT)
@@ -68,8 +76,8 @@ _BINARY = {
 }
 
 
-def _binary(symbol, reverse=False):
-    def combine(left, right):
+def _binary(symbol: ExprOp, reverse: bool = False) -> Callable[[Expr, object], Expr]:
+    def combine(left: Expr, right: object) -> Expr:
         return Expr(symbol, (right, left) if reverse else (left, right))
     return combine
 
@@ -83,14 +91,14 @@ class Expr:
         if type(self._op) is not ExprOp:
             object.__setattr__(self, '_op', ExprOp(self._op))
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Expr:
         if self._op == ExprOp.POS and name == 'bits':
             return self
         if name.startswith('__'):
             raise AttributeError(name)
         return Expr(ExprOp.MEMBER, (self, name))
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int | Expr) -> Expr:
         if self._op == ExprOp.THIS:
             raise TypeError('use this.name for direct field references')
         return Expr(ExprOp.INDEX, (self, index))
@@ -115,7 +123,8 @@ class Expr:
     __and__, __rand__ = _binary(ExprOp.BIT_AND), _binary(ExprOp.BIT_AND, True)
     __or__, __ror__ = _binary(ExprOp.BIT_OR), _binary(ExprOp.BIT_OR, True)
     __xor__, __rxor__ = _binary(ExprOp.XOR), _binary(ExprOp.XOR, True)
-    __eq__, __ne__ = _binary(ExprOp.EQ), _binary(ExprOp.NE)
+    # Symbolic equality builds an Expr, unlike object.__eq__'s bool.
+    __eq__, __ne__ = _binary(ExprOp.EQ), _binary(ExprOp.NE)  # type: ignore[assignment]
     __lt__, __le__ = _binary(ExprOp.LT), _binary(ExprOp.LE)
     __gt__, __ge__ = _binary(ExprOp.GT), _binary(ExprOp.GE)
 
@@ -145,7 +154,7 @@ class Expr:
         return f'({a!r} {self._op} {self._args[1]!r})'
 
 
-def walk(expr, *, stop=None):
+def walk(expr: object, *, stop: Callable[[Expr], bool] | None = None) -> Iterator[Expr]:
     if isinstance(expr, Expr):
         yield expr
         if stop is None or not stop(expr):
@@ -153,7 +162,7 @@ def walk(expr, *, stop=None):
                 yield from walk(arg, stop=stop)
 
 
-def rewrite(expr, transform):
+def rewrite(expr: object, transform: Callable[[Expr], object | None]):
     """Preorder substitution. A replacement owns its subtree."""
     if not isinstance(expr, Expr):
         return expr
@@ -166,11 +175,11 @@ def rewrite(expr, transform):
     return Expr(expr._op, args)
 
 
-def structural_key(obj, literal=None):
+def structural_key(obj: object, literal: Callable[[object], object] | None = None):
     """Share symbolic identity, letting the disk cache encode portable leaves."""
     if isinstance(obj, Expr):
         return 'expr', obj._op.value, tuple(structural_key(arg, literal) for arg in obj._args)
-    if type(obj) in (tuple, list):
+    if type(obj) is tuple or type(obj) is list:
         return type(obj).__name__, tuple(structural_key(arg, literal) for arg in obj)
     if literal is not None:
         return literal(obj)
@@ -185,7 +194,7 @@ pos = Expr(ExprOp.POS)
 i = Expr(ExprOp.INDEX_VAR)
 
 
-def _field_ref(kind, field):
+def _field_ref(kind: ExprOp, field: Expr) -> Expr:
     if (
         not isinstance(field, Expr)
         or field._op != ExprOp.MEMBER
@@ -195,15 +204,12 @@ def _field_ref(kind, field):
     return Expr(kind, (field,))
 
 
-def branchof(field):
+def branchof(field: Expr) -> Expr:
     """Zero-based index of the selected direct choice branch, including Empty."""
     return _field_ref(ExprOp.BRANCHOF, field)
 
 
-def bitsizeof(field):
-    """Bit width of a fixed declaration or the selected field on this path."""
-    if isinstance(field, Expr):
-        return _field_ref(ExprOp.BITSIZEOF, field)
+def _fixed_bits(field: object) -> int:
     from .nodes import BytesNode, IntegerNode, PaddingNode
 
     if isinstance(field, IntegerNode | PaddingNode) and type(field.bits) is int:
@@ -213,28 +219,59 @@ def bitsizeof(field):
     raise TypeError('expected a fixed integer, Bytes, Padding or this.field')
 
 
-def sizeof(field):
+@overload
+def bitsizeof(field: Expr) -> Expr: ...
+
+
+@overload
+def bitsizeof(field: IntegerNode | BytesNode | PaddingNode) -> int: ...
+
+
+def bitsizeof(field: object) -> int | Expr:
+    """Bit width of a fixed declaration or the selected field on this path."""
+    if isinstance(field, Expr):
+        return _field_ref(ExprOp.BITSIZEOF, field)
+    return _fixed_bits(field)
+
+
+@overload
+def sizeof(field: Expr) -> Expr: ...
+
+
+@overload
+def sizeof(field: IntegerNode | BytesNode | PaddingNode) -> int: ...
+
+
+def sizeof(field: object) -> int | Expr:
     """Whole bytes occupied by a fixed declaration or a field on the selected path."""
     if isinstance(field, Expr):
         return _field_ref(ExprOp.SIZEOF, field)
-    length, tail = divmod(bitsizeof(field), 8)
+    length, tail = divmod(_fixed_bits(field), 8)
     if tail:
         raise ValueError('sizeof requires whole bytes, use bitsizeof for bit fields')
     return length
 
 
-def countof(field):
+def countof(field: Expr) -> Expr:
     """Number of elements of a repeated field."""
     return _field_ref(ExprOp.COUNTOF, field)
 
 
-def conjunction(old, new):
+@overload
+def conjunction(old: Expr | bool | None, new: Expr) -> Expr: ...
+
+
+@overload
+def conjunction(old: Expr | bool | None, new: bool) -> Expr | bool: ...
+
+
+def conjunction(old: Expr | bool | None, new: Expr | bool) -> Expr | bool:
     if old is None:
         return new
     return Expr(ExprOp.AND, (old, new))
 
 
-def evaluate(expr, context):
+def evaluate(expr: object, context: _Context):
     """Read only the references reached on this path, including short-circuit guards."""
     if not isinstance(expr, Expr):
         return expr

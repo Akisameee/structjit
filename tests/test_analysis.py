@@ -1,34 +1,18 @@
 """Behavior shared by Python and both native search graphs."""
 
 from collections import UserDict
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 
 from structjit import (
     MANY, OPTIONAL, Align, Assert, Bytes, DecodeError, EncodeError, Padding,
-    Struct, UInt8, UInt16, countof, i, sizeof, this, value,
+    Struct, UInt8, UInt16, countof, i, this, value,
 )
 from structjit.ir import graph
 from structjit.llvm.cache import Layout
 from structjit.llvm.compiler import Compiler
-from structjit.llvm.emitter import API, ENCODE_API
-from structjit.llvm.jit import NativeModule
+from tests.support import CodecTestCase
 
 
-class AnalysisTests(TestCase):
-    def codecs(self, cls):
-        yield bytes, cls.decode
-        with TemporaryDirectory() as tmp:
-            for optimize in (False, True):
-                pair = []
-                for encoding in (True, False):
-                    layout = Layout(cls, encoding, optimize=optimize)
-                    api = API | ENCODE_API if encoding else API
-                    module = NativeModule(layout, api, Path(tmp), Compiler)
-                    pair.append(module.function('encode' if encoding else 'decode'))
-                yield tuple(pair)
-
+class AnalysisTests(CodecTestCase):
     def check_error(self, error, label, expr, func, arg):
         with self.assertRaises(error) as caught:
             func(arg)
@@ -116,6 +100,17 @@ class AnalysisTests(TestCase):
                 encode, Packet(n=2, data=256),
             )
 
+    def test_zero_product_does_not_move_an_unsafe_length_before_repeat_finishes(self):
+        class Packet(Struct):
+            fields = ['n' / UInt8, 'xs' / ((UInt8 | UInt16) * 2)[(this.n << 62) * 0]]
+
+        for index, (_, decode) in enumerate(self.codecs(Packet)):
+            with self.assertRaises(DecodeError):
+                decode(bytes([2, 1]))
+            if index:
+                with self.assertRaises(OverflowError):
+                    decode(bytes([2, 1, 1]))
+
     def test_zero_alignment_after_folding(self):
         class Bad(Struct):
             fields = ['n' / UInt8 << 0, Align(this.n)]
@@ -191,14 +186,15 @@ class AnalysisTests(TestCase):
         class Fixed(Struct):
             fields = ['n' / UInt8 << 3, 'xs' / Bytes(size)]
 
-        graph(Small)
+        small = graph(Small)
         info = Small._analysis
         graph(Small, encoding=True)
         self.assertIs(info, Small._analysis)
-        graph(Fixed)
-        self.assertEqual(info.sizes[1].bounds.hi, 510 * 8)
-        self.assertEqual(Fixed._analysis.sizes[1].exact, 48)
-        self.assertIsNone(info.sizes[1].exact)
+        fixed = graph(Fixed)
+        width = small.shapes[small.fields[1].id].width
+        self.assertEqual(width.hi, 510 * 8)
+        self.assertEqual(fixed.shapes[fixed.fields[1].id].width.exact, 48)
+        self.assertIsNone(width.exact)
 
     def test_direct_child_summaries_only(self):
         class Leaf(Struct):
@@ -353,12 +349,10 @@ class AnalysisTests(TestCase):
         class Packet(Struct):
             fields = ['n' / UInt8 << (this.tail + 1), 'tail' / UInt8 * OPTIONAL]
 
-        with TemporaryDirectory() as tmp:
-            for warm in (False, True):
-                layout = Layout(Packet, True)
-                module = NativeModule(layout, API | ENCODE_API, Path(tmp), Compiler)
-                self.assertEqual(module.hit, warm)
-                self.check_error(
-                    TypeError, 'Packet.n', 'fields[0] assign (this.tail + 1)',
-                    module.function('encode'), Packet(),
-                )
+        for warm in (False, True):
+            module = self.native(Packet, True, encoding=True)
+            self.assertEqual(module.hit, warm)
+            self.check_error(
+                TypeError, 'Packet.n', 'fields[0] assign (this.tail + 1)',
+                module.function('encode'), Packet(),
+            )

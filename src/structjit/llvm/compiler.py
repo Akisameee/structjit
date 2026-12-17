@@ -3,13 +3,15 @@
 import ctypes as ct
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from llvmlite import ir
 
 from ..errors import DecodeError, EncodeError
 from ..fields import Struct
-from ..ir import DefaultType, OpType
+from ..ir import DefaultType
+from ..nodes import StructNode
 from .build import BuildEmitter
 from .cache import Layout
 from .emitter import (
@@ -45,7 +47,7 @@ from .scan import ScanEmitter
 
 
 class EntryEmitter(Emitter):
-    def emit(self, root):
+    def emit(self, root: StructNode) -> None:
         b = self.b
         encoding = self.compiler.encoding
         context = self.compiler.context
@@ -81,12 +83,13 @@ class EntryEmitter(Emitter):
                 self.call('PyMem_Free', b.bitcast(self.get(TAPE, BUFFER), PTR))
                 b.ret(NULL)
             self.set(OWNERS, owners)
-            sequences = self.call('PyDict_New')
-            with b.if_then(b.icmp_unsigned('==', sequences, NULL), likely=False):
-                self.call('Py_DecRef', owners)
-                self.call('PyMem_Free', b.bitcast(self.get(TAPE, BUFFER), PTR))
-                b.ret(NULL)
-            self.set(SEQUENCES, sequences)
+            if self.compiler.uses_sequences:
+                sequences = self.call('PyDict_New')
+                with b.if_then(b.icmp_unsigned('==', sequences, NULL), likely=False):
+                    self.call('Py_DecRef', owners)
+                    self.call('PyMem_Free', b.bitcast(self.get(TAPE, BUFFER), PTR))
+                    b.ret(NULL)
+                self.set(SEQUENCES, sequences)
         status = b.call(self.compiler.scans[root], [self.ctx, base, I64(0), I1(0)])
         success, release = self.block('matched'), self.block('release')
         dispatch = b.switch(status, release)
@@ -117,7 +120,8 @@ class EntryEmitter(Emitter):
         for obj, block in paths:
             result.add_incoming(obj, block)
         if encoding:
-            self.call('Py_DecRef', self.get(SEQUENCES))
+            if self.compiler.uses_sequences:
+                self.call('Py_DecRef', self.get(SEQUENCES))
             self.call('Py_DecRef', self.get(OWNERS))
             self.call('PyMem_Free', b.bitcast(self.get(OUTPUT, BUFFER), PTR))
         for vector in (STACK, TAPE):
@@ -126,30 +130,31 @@ class EntryEmitter(Emitter):
 
 
 class Compiler:
-    def __init__(self, layout):
+    def __init__(self, layout: Layout) -> None:
         self.layout = layout
         cls = layout.root
         self.encoding = encoding = layout.encoding
         self.context = ENCODE_CONTEXT if encoding else CONTEXT
         self.api = API | ENCODE_API if encoding else API
         self.root = cls
-        self.references = {}
-        self.failures = {}
+        self.references: dict[tuple, int] = {}
+        self.failures: dict[tuple[type[Exception], str], int] = {}
         self.module = ir.Module(name='StructEncode' if encoding else 'StructSearch')
         self.plans = layout.plans
+        self.uses_sequences = False
         self.factories = {
             shape
             for shape, plan in self.plans.items()
             if encoding and any(
-                op.type is OpType.ENTER and op.site.default_type is DefaultType.FACTORY
+                op.site is not None and op.site.default_type is DefaultType.FACTORY
                 for block in plan.blocks
                 for op in block.ops
             )
         }
         if encoding and not self.factories:
             del self.api['PyObject_CallNoArgs']
-        self.scans = {}
-        self.builders = {}
+        self.scans: dict[StructNode, ir.Function] = {}
+        self.builders: dict[StructNode, ir.Function] = {}
         for symbol, signature in self.api.items():
             function(self.module, symbol, *signature)
         self.reserve = emit_reserve(self.module)
@@ -165,7 +170,7 @@ class Compiler:
         entry = function(self.module, name, PTR, PTR, PTR.as_pointer(), I64)
         EntryEmitter(self, entry).emit(cls)
 
-    def declare(self, cls):
+    def declare(self, cls: StructNode) -> None:
         name = f'{len(self.scans)}_{self.plans[cls].name}'
         ctx = self.context.as_pointer()
         scan = function(self.module, 'scan_' + name, I32, ctx, I64, I64, I1)
@@ -175,10 +180,12 @@ class Compiler:
             self.builders[cls] = function(self.module, 'build_' + name, PTR, ctx, I64, PTR)
 
 
-class _CompiledCodec:
+class _CompiledCodec[S: Struct]:
     """Explicit opt-in. Unsupported constructs never silently fall back to Python."""
 
-    def __init__(self, cls, directory=None):
+    operation: str
+
+    def __init__(self, cls: type[S], directory: str | os.PathLike[str] | None = None) -> None:
         if sys.implementation.name != 'cpython' or ct.sizeof(ct.c_ssize_t) != 8:
             raise RuntimeError('structjit requires 64-bit CPython')
         if not isinstance(cls, type) or not issubclass(cls, Struct) or cls is Struct:
@@ -193,19 +200,29 @@ class _CompiledCodec:
         setattr(self, self.operation, self.native.function(self.operation))
 
 
-class CompiledDecoder(_CompiledCodec):
+class CompiledDecoder[S: Struct](_CompiledCodec[S]):
     operation = 'decode'
+    decode: Callable[[bytes], S]
 
 
-class CompiledEncoder(_CompiledCodec):
+class CompiledEncoder[S: Struct](_CompiledCodec[S]):
     operation = 'encode'
+    encode: Callable[[S | dict], bytes]
 
 
-def compile_encoder(cls, *, directory=None):
+def compile_encoder[S: Struct](
+    cls: type[S],
+    *,
+    directory: str | os.PathLike[str] | None = None,
+) -> CompiledEncoder[S]:
     """Compile a native encoder without replacing Struct.encode or __bytes__."""
     return CompiledEncoder(cls, directory)
 
 
-def compile_decoder(cls, *, directory=None):
+def compile_decoder[S: Struct](
+    cls: type[S],
+    *,
+    directory: str | os.PathLike[str] | None = None,
+) -> CompiledDecoder[S]:
     """Compile a Struct decoder without changing its Python implementation."""
     return CompiledDecoder(cls, directory)

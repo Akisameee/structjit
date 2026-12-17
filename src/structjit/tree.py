@@ -1,6 +1,8 @@
 """Render the exact nodes used by the search engine."""
 
-from .expr import MISSING
+from __future__ import annotations
+
+from .expr import MISSING, Expr
 from .nodes import (
     AlignNode,
     Assert,
@@ -8,6 +10,7 @@ from .nodes import (
     ChoiceNode,
     EmptyNode,
     IntegerNode,
+    Node,
     PaddingNode,
     RepeatNode,
     StructNode,
@@ -15,11 +18,11 @@ from .nodes import (
 )
 
 
-def _checks(assertions):
+def _checks(assertions: tuple[Assert, ...]) -> str:
     return ''.join(f' {check.kind}={check.expr!r}' for check in assertions)
 
 
-def describe(node):
+def describe(node: Node) -> str:
     if isinstance(node, IntegerNode):
         label = 'Int' if node.signed else 'UInt'
         return f'{label}{node.bits}' + (' little' if node.endian == 'little' else '')
@@ -35,18 +38,24 @@ def describe(node):
         return 'Choice OPTIONAL' if node.optional else 'Choice'
     if isinstance(node, EmptyNode):
         return 'Empty (implicit)'
+    if not isinstance(node, RepeatNode):
+        raise NotImplementedError(f'cannot describe {type(node).__name__}')
     low, high = node.minimum, node.maximum
     if high is None and isinstance(low, int) and low in (0, 1):
         return 'Repeat SOME' if low else 'Repeat MANY'
     return f'Repeat({low!r}, {high!r})'
 
 
-def _node(node, name=None, guard=None):
+def _node(
+    node: Node | Assert,
+    name: str | None = None,
+    guard: Expr | bool | None = None,
+) -> tuple[str, list]:
+    if isinstance(node, Assert):
+        return f'Assert({node.expr!r})', []
     original = node
     if isinstance(node, StructRefNode):
         node = node.target
-    if isinstance(node, Assert):
-        return f'Assert({node.expr!r})', []
     label = describe(node)
     children = []
     if isinstance(node, ChoiceNode):
@@ -73,11 +82,11 @@ def _node(node, name=None, guard=None):
     return label, children
 
 
-def tree(root):
+def tree(root: StructNode) -> str:
     label, children = _node(root)
     lines = [label]
 
-    def draw(children, prefix):
+    def draw(children: list[tuple[str, list]], prefix: str) -> None:
         for index, (label, nested) in enumerate(children):
             last = index == len(children) - 1
             lines.append(prefix + ('└── ' if last else '├── ') + label)
