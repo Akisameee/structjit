@@ -22,7 +22,10 @@ from ..nodes import (
     StructRefNode,
 )
 from .assignment import Assignments, Check, Patch
-from .model import Block, DefaultType, Edge, Graph, Op, OpType, Role, Site, Wire, WireType
+from .model import (
+    AdvanceOp, InitOp, Op, OpType, ReturnOp, SetOp, SiteOp,
+    Block, DefaultType, Edge, Graph, Role, Site, Wire, WireType,
+)
 
 ctx = Expr(ExprOp.CONTEXT)
 input_value = Expr(ExprOp.INPUT)
@@ -40,13 +43,16 @@ class BoundGraph:
     defaults: dict[int, object]
 
 
-def bind_graph(cls: StructNode, *, encoding: bool = False) -> BoundGraph:
+def bind_graph(cls: StructNode, *, encoding: bool = False, nested: bool = False) -> BoundGraph:
     """Cache the graph and its local class/default bindings together."""
     key = '_encode_graph' if encoding else '_decode_graph'
     plan = vars(cls).get(key)
     if plan is None:
         plan = _Builder(cls, encoding).build()
         setattr(cls, key, plan)
+    if not nested and plan.graph.parent_fields:
+        name = plan.graph.parent_fields[0]
+        raise NameError(f'{cls.__name__}: parent.{name} requires an enclosing Struct')
     return plan
 
 
@@ -136,14 +142,15 @@ class _Builder:
         self.assignments.finish()
         self.position = len(self.root.fields)
         at = self.checks(at, self.root._bounds, -1)
-        self.ops[at].append(Op(OpType.RETURN))
+        self.ops[at].append(ReturnOp())
         blocks = tuple(
             Block(tuple(ops), self.edges.get(i, ()))
             for i, ops in enumerate(self.ops)
         )
         plan = Graph(
             self.root.__name__, self.encoding, blocks, tuple(self.fields),
-            tuple(cls.__name__ for cls in self.analysis.children), self.analysis.constraints,
+            tuple(cls.__name__ for cls in self.analysis.children),
+            self.analysis.parent_fields, self.analysis.arguments, self.analysis.constraints,
             tuple(self.loop_limits),
         )
         return BoundGraph(plan, self.root, self.analysis.children, self.defaults)
@@ -216,7 +223,7 @@ class _Builder:
             self.fields.append(site)
             self.assignments.publish(index, Attr.START)
         self.path.append(site)
-        self.ops[at].append(Op(OpType.ENTER, site))
+        self.ops[at].append(SiteOp(OpType.ENTER, site))
         expected = None
         origin = self.origin(node.assign, 'assign')
         if isinstance(node, ChoiceNode):
@@ -237,7 +244,7 @@ class _Builder:
             append = self.block()
             self.link(at, Edge(append, ctx.size_bits > 0))
             at = append
-        self.ops[at].append(Op(OpType.LEAVE, site))
+        self.ops[at].append(SiteOp(OpType.LEAVE, site))
         return at
 
     def layout(self, at: int, attr: Attr, *expressions: int | Expr | None) -> tuple[int, tuple]:
@@ -312,7 +319,7 @@ class _Builder:
         if not self.encoding or source is not None:
             self.transfer(at, site, wire, extent, source, origin=origin)
         if wire.type is not WireType.EMPTY:
-            self.ops[at].append(Op(OpType.ADVANCE, site, extent, wire, origin))
+            self.ops[at].append(AdvanceOp(site, wire, extent, origin))
         return at, expected
 
     def transfer(
@@ -330,14 +337,14 @@ class _Builder:
         slot = Expr(ExprOp.VALUE, (site.id,))
         if wire.type is WireType.EMPTY:
             source = input_value if self.encoding else Expr(ExprOp.LITERAL, (None,))
-            self.ops[at].append(Op(OpType.SET, site, (slot, source), wire, origin))
+            self.ops[at].append(SetOp(site, wire, (slot, source), origin))
             return
         span = Expr(ExprOp.BUFFER, (start, wire.width(extent)))
-        if self.encoding:
-            self.ops[at].append(Op(OpType.SET, site, (slot, source), wire, origin))
-            self.ops[at].append(Op(OpType.SET, site, (span, slot), wire, origin))
+        if source is not None:
+            self.ops[at].append(SetOp(site, wire, (slot, source), origin))
+            self.ops[at].append(SetOp(site, wire, (span, slot), origin))
         elif wire.checked or wire.type not in (WireType.PADDING, WireType.ALIGN):
-            self.ops[at].append(Op(OpType.SET, site, (slot, span), wire, origin))
+            self.ops[at].append(SetOp(site, wire, (slot, span), origin))
 
     def choice(self, at: int, choice: ChoiceNode) -> int:
         join = self.block()
@@ -369,7 +376,7 @@ class _Builder:
                 length = self.resolve(info.expr)
             self.loop_limits.append((site.id, check.kind, length))
         origin = self.origin(node.minimum, 'repeat', node.maximum)
-        self.ops[at].append(Op(OpType.INIT, site, bounds, origin=origin))
+        self.ops[at].append(InitOp(site, bounds, origin))
         head, body, finish = self.block(), self.block(), self.block()
         self.link(at, Edge(head))
         more = ctx.i < ctx.hi if self.encoding or node.maximum is not None else None
@@ -381,14 +388,22 @@ class _Builder:
         )
         end = self.lower(body, node.node, Role.ITEM, progress=node.maximum is None)
         self.link(end, Edge(head))
-        self.ops[finish].append(Op(OpType.FINISH, site))
+        self.ops[finish].append(SiteOp(OpType.FINISH, site))
         return finish
 
     def call(self, at: int, site: Site) -> int:
+        target = self.analysis.constraints.results[site.id].target
+        assert target is not None
+        for index in self.analysis.arguments[target]:
+            if index >= self.path[0].index:
+                name = self.analysis.names[index]
+                raise NameError(f'{self.root.__name__}: parent.{name} is not available here')
+            self.assignments.require_value(index)
         dispatch, resume, after = self.block(), self.block(), self.block()
-        for block, kind in ((at, OpType.CALL), (resume, OpType.RESUME)):
-            self.ops[block].append(Op(kind, site))
-            self.link(block, Edge(dispatch))
+        self.ops[at].append(SiteOp(OpType.CALL, site))
+        self.ops[resume].append(SiteOp(OpType.RESUME, site))
+        self.link(at, Edge(dispatch))
+        self.link(resume, Edge(dispatch))
         self.link(
             dispatch,
             Edge(after, ctx.pending == 0, commit=True),

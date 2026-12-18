@@ -13,14 +13,16 @@ from structjit import (
     this,
 )
 from structjit.expr import Expr
-from structjit.ir import Op, OpType, graph
+from structjit.ir import OpType, Role, SetOp, Site, Wire, WireType, graph
 from tests.support import CodecTestCase
 
 
 class SetTests(CodecTestCase):
     def test_set_rejects_read_only_destinations(self):
+        site = Site(0, Role.FIELD, 0, 'n')
+        wire = Wire(WireType.INTEGER, 8)
         with self.assertRaisesRegex(TypeError, 'writable'):
-            Op(OpType.SET, inputs=(pos, this.n))
+            SetOp(site, wire, (pos, this.n))
 
     def test_set_is_an_op_and_the_span_is_an_operand(self):
         class Packet(Struct):

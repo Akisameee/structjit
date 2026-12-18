@@ -1,8 +1,8 @@
 """Declarative binary layouts and codecs."""
 
 from .errors import DecodeError, EncodeError
-from .expr import Expr, bitsizeof, branchof, countof, i, pos, sizeof, this, value
-from .fields import Field, Struct, sjit
+from .expr import Expr, bitsizeof, branchof, countof, i, parent, pos, sizeof, this, value
+from .fields import Field, Struct, complie_struct
 from .nodes import (
     MANY,
     OPTIONAL,
@@ -29,5 +29,6 @@ __all__ = [
     'MANY', 'OPTIONAL', 'SOME', 'Align', 'Assert', 'Bytes', 'DecodeError',
     'EncodeError', 'Expr', 'Field', 'Int', 'Int8', 'Int16', 'Int32', 'Int64',
     'Node', 'Padding', 'Repeat', 'Struct', 'UInt', 'UInt8', 'UInt16', 'UInt32',
-    'UInt64', 'bitsizeof', 'branchof', 'countof', 'i', 'pos', 'sizeof', 'sjit', 'this', 'value',
+    'UInt64', 'bitsizeof', 'branchof', 'complie_struct', 'countof', 'i', 'parent', 'pos', 'sizeof',
+    'this', 'value',
 ]

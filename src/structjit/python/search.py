@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ..errors import DecodeError, EncodeError
 from ..expr import MISSING, Expr, ExprOp, evaluate, rewrite
-from ..ir import DefaultType, Op, OpType, Role, Site, Wire, WireType, bind_graph
+from ..ir import (
+    AdvanceOp, InitOp, OpType, ReturnOp, SetOp, SiteOp,
+    DefaultType, Role, Site, Wire, WireType, bind_graph,
+)
 from ..ir.lower import BoundGraph
 from .bits import little_wire, read, unpack, write
 
@@ -27,6 +30,7 @@ class _Cell:
     upper: int | None = None
     floor: int = 0
     records: list[_Cell] = field(init=False, repr=False, compare=False)
+    arguments: tuple[int | None, ...] = ()
     generated: dict | None = None
     branch: int = 0
     width: int | None = None
@@ -195,7 +199,7 @@ class Search:
                 call = None
                 for op in plan.graph.blocks[pc].ops:
                     # Calls and returns always terminate the operation list.
-                    if op.type is OpType.RETURN:
+                    if isinstance(op, ReturnOp):
                         if not callers:
                             return True
                         plan, base, pc = callers.pop()
@@ -218,13 +222,14 @@ class Search:
                 if resume:
                     continue
                 if call is not None:
-                    assert call.site is not None
                     target = plan.graph.child_index(call.site)
-                    child = bind_graph(plan.children[target], encoding=self.encoding)
+                    child = bind_graph(plan.children[target], encoding=self.encoding, nested=True)
                     resume = call.type is OpType.RESUME
                     if not resume and not self.open_struct(child, cell):
                         resume = True
                         continue
+                    if not resume and (indices := plan.graph.arguments[target]):
+                        cell.arguments = tuple(base.records[index].value for index in indices)
                     callers.append((plan, base, pc))
                     plan, base, pc = child, cell, child.graph.entry
                     continue
@@ -248,11 +253,15 @@ class Search:
                 resume = False
                 break
 
-    def execute(self, op: Op, cell: _Cell, base: _Cell, plan: BoundGraph) -> _Cell | None:
+    def execute(
+        self,
+        op: SiteOp | SetOp | AdvanceOp | InitOp,
+        cell: _Cell,
+        base: _Cell,
+        plan: BoundGraph,
+    ) -> _Cell | None:
         site = op.site
-        assert site is not None
-        kind = op.type
-        if kind is OpType.ENTER:
+        if op.type is OpType.ENTER:
             source = MISSING
             if self.encoding:
                 if site.role is Role.ITEM:
@@ -267,7 +276,7 @@ class Search:
                 return record
             return _Cell(self.at, source, cell)
 
-        if kind is OpType.LEAVE:
+        if op.type is OpType.LEAVE:
             parent = cell.parent
             if site.role is Role.FIELD:
                 name = site.name
@@ -284,18 +293,17 @@ class Search:
                 parent.value.append(cell.value)
             return parent
 
-        if kind is OpType.SET:
+        if isinstance(op, SetOp):
             self.assign(op, cell, base, plan)
-        elif kind is OpType.ADVANCE:
+        elif isinstance(op, AdvanceOp):
             width = cell.width
             if width is None:
-                assert op.wire is not None
                 width = self.bit_width(op.wire.width(op.inputs), cell, base)
                 if width < 0:
                     raise _RejectCandidate
                 self.ensure(self.at + width)
             self.advance(width)
-        elif kind is OpType.INIT:
+        elif isinstance(op, InitOp):
             low, high = op.inputs
             cell.lower = self.size(low, cell, base)
             cell.upper = self.size(high, cell, base) if high is not None else None
@@ -308,8 +316,8 @@ class Search:
                     return None
                 cell.lower = cell.upper = n
             cell.value = []
-        elif kind is not OpType.FINISH:
-            raise NotImplementedError(kind)
+        elif op.type is not OpType.FINISH:
+            raise NotImplementedError(op.type)
         return cell
 
     @staticmethod
@@ -383,9 +391,8 @@ class Search:
             raise _RejectCandidate
         return start, start + width
 
-    def assign(self, op: Op, cell: _Cell, base: _Cell, plan: BoundGraph) -> None:
+    def assign(self, op: SetOp, cell: _Cell, base: _Cell, plan: BoundGraph) -> None:
         site, wire = op.site, op.wire
-        assert site is not None and wire is not None
         dest, source = op.inputs
         target = base.records[site.index] if site.role is Role.FIELD else cell
         if dest._op == ExprOp.BUFFER:

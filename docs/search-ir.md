@@ -48,7 +48,7 @@ print(graph(Frame, encoding=True))
 Graph(name, encoding, blocks, fields, children, constraints, loop_limits, entry=0)
 Block(ops, edges)
 Site(id, role, index, name, default_type)
-Op(type, site, inputs, wire, origin)
+Op = SiteOp | SetOp | AdvanceOp | InitOp | ReturnOp
 Edge(target, guard=None, commit=False, origin=None)
 Result(type, parts, target)
 ```
@@ -59,11 +59,23 @@ Result(type, parts, target)
 | `Graph.fields` | 本层字段对应的 Site，按字段下标排列，跳过独立 Assert |
 | `Graph.children` | 局部子图名，供打印。调用和构造使用编号，允许同名子类 |
 | `Site` | 一次声明出现的位置。角色区分字段、分支和重复元素。下标在它的父级内有效 |
-| `Op.inputs` | 操作数。SET 按顺序保存目标与来源，INIT 保存重复次数上下限 |
-| `Op.wire` | SET 和 ADVANCE 使用的格式，包含整数位宽、符号、字节序或其他基础类型信息 |
 | `Graph.results[site.id]` | 此处的候选如何转成对象。选择记录各分支编号，列表记录元素编号，结构记录局部子图编号 |
 | `Edge.guard` | 到达这条边时才求值的 Expr。无条件时为 None |
 | `Edge.commit` | 条件通过时放弃本次分派的其余出边 |
+
+### 指令类型
+
+`Op` 是联合类型。构图时直接创建具体指令。所有指令都能读取 `op.type`、`op.inputs` 和 `op.origin`，无操作数的指令共享空元组，无诊断位置时 `origin` 为 `None`。
+
+| 构造方式 | OpType | 操作数 |
+|---|---|---|
+| `SiteOp(type, site)` | ENTER、LEAVE、FINISH、CALL、RESUME | 无 |
+| `SetOp(site, wire, inputs, origin=None)` | SET | 两个表达式，按目标、来源排列 |
+| `AdvanceOp(site, wire, inputs=(), origin=None)` | ADVANCE | 整数使用空元组，Bytes、Padding、Align 分别提供字节数、位数、对齐单位 |
+| `InitOp(site, inputs, origin=None)` | INIT | 重复次数下限和上限，无上限时第二项为 `None` |
+| `ReturnOp()` | RETURN | 无 |
+
+只有 `SetOp` 和 `AdvanceOp` 持有 `wire`。`ReturnOp` 结束当前结构的搜索，没有 `site`。
 
 ### SET、位区间与类型
 
@@ -76,6 +88,8 @@ Result(type, parts, target)
 **当前边界**　`buffer`、`offset`、`assigned`、`byte_bits`、`align_bits` 是构图器生成的内部表达式，只支持下述读写场景。任意区间访问、用户自定义 Node 的读写接口和通用类型推导留待具体需求验证。
 
 `BoundGraph` 把图与本进程的根类、子类表、默认值表关联起来。图内没有声明节点。调用、构造和缓存重绑定共用编号。LLVM 在完整匹配后才执行对象构造代码，根据结果表选取匹配分支、遍历列表和调用子结构的构造函数。构图完成后编译和加载都无需重新读取 `Struct.fields`，见[隔离测试](../tests/test_lowering.py)。
+
+子图的 `parent_fields` 按首次引用顺序列出父字段名。父图的 `arguments[target]` 保存对应的本地字段编号，在每个调用点检查这些值是否就绪。Python 在进入子结构时保存参数元组。LLVM 为每个引用的字段增加一个整数形参，`CALL` 和 `RESUME` 都从调用方已确定的字段记录取值。这样同一子图可供不同父布局调用，回溯栈的格式保持不变。
 
 块编号标记执行位置，结果槽标记数据。一个 Repeat 跨多个块，两个分支可以把结果交给同一个出口。两处复用 `UInt8` 的声明有各自的结果槽。循环体只构建一次，各次迭代的候选保存在运行时的不同记录中。原始 Python 对象上无需添加 ID。
 

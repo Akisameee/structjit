@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 class ExprOp(StrEnum):
     THIS = 'this'
+    PARENT = 'parent'
     MEMBER = '.'
     INDEX = '[]'
     FIELD = 'field'
@@ -99,8 +100,8 @@ class Expr:
         return Expr(ExprOp.MEMBER, (self, name))
 
     def __getitem__(self, index: int | Expr) -> Expr:
-        if self._op == ExprOp.THIS:
-            raise TypeError('use this.name for direct field references')
+        if self._op in (ExprOp.THIS, ExprOp.PARENT):
+            raise TypeError(f'use {self._op}.name for direct field references')
         return Expr(ExprOp.INDEX, (self, index))
 
     def __bool__(self):
@@ -145,6 +146,8 @@ class Expr:
             return f'{self._op}(this.{self._args[1]})'
         if self._op == ExprOp.FIELD:
             return f'this.{self._args[1]}'
+        if self._op == ExprOp.PARENT:
+            return f'parent.{self._args[1]}'
         if self._op == ExprOp.MEMBER:
             return f'{a!r}.{self._args[1]}'
         if self._op == ExprOp.INDEX:
@@ -189,6 +192,7 @@ def structural_key(obj: object, literal: Callable[[object], object] | None = Non
 
 
 this = Expr(ExprOp.THIS)
+parent = Expr(ExprOp.PARENT)
 value = Expr(ExprOp.VALUE)
 pos = Expr(ExprOp.POS)
 i = Expr(ExprOp.INDEX_VAR)
@@ -286,6 +290,8 @@ def evaluate(expr: object, context: _Context):
         return record.branch if op == ExprOp.BRANCHOF else len(record.value)
     if op == ExprOp.FIELD:
         return context.fields[args[1]]
+    if op == ExprOp.PARENT:
+        return context.base.arguments[args[0]]
     if op == ExprOp.ABSENT:
         return evaluate(args[0], context) is None
     if op == ExprOp.CONTEXT:

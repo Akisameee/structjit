@@ -17,15 +17,15 @@ class DecoratorTests(TestCase):
 
     def test_native_methods_reuse_class_codecs(self):
         with patch.dict(os.environ, STRUCTJIT_CACHE_DIR=str(self.directory)):
-            @structjit.sjit
+            @structjit.complie_struct
             class Frame(Struct):
                 fields = ['n' / UInt8 | UInt16]
 
         encoder, decoder = Frame._encoder, Frame._decoder
         self.assertIsInstance(encoder, CompiledEncoder)
         self.assertIsInstance(decoder, CompiledDecoder)
-        self.assertEqual(encoder.native.path.parent, self.directory)
-        self.assertEqual(decoder.native.path.parent, self.directory)
+        self.assertEqual(encoder.native.path, decoder.native.path)
+        self.assertEqual(list(self.directory.iterdir()), [encoder.native.path])
         with (
             patch('structjit.fields.encode_struct', side_effect=AssertionError),
             patch('structjit.fields.decode_struct', side_effect=AssertionError),
@@ -42,7 +42,7 @@ class DecoratorTests(TestCase):
         class Item(Struct):
             fields = ['n' / UInt8 | UInt16]
 
-        @structjit.sjit(directory=self.directory)
+        @structjit.complie_struct(directory=self.directory)
         class Packet(Struct):
             fields = ['items' / Item * 2, 'end' / UInt8 == 255]
 
@@ -58,14 +58,14 @@ class DecoratorTests(TestCase):
         self.assertIs(Item.encode, Struct.encode)
 
     def test_undecorated_subclass_does_not_use_parent_layout(self):
-        @structjit.sjit(directory=self.directory)
+        @structjit.complie_struct(directory=self.directory)
         class Header(Struct):
             fields = ['n' / UInt8]
 
         class Extended(Header):
             fields = [*Header.fields, 'delta' / Int8]
 
-        @structjit.sjit(directory=self.directory)
+        @structjit.complie_struct(directory=self.directory)
         class Wide(Header):
             fields = ['n' / UInt16]
 
@@ -83,7 +83,7 @@ class DecoratorTests(TestCase):
             fields = ['x' / Int8]
 
         with self.assertRaises(NotImplementedError):
-            structjit.sjit(Signed, directory=self.directory)
+            structjit.complie_struct(Signed, directory=self.directory)
         self.assertIs(Signed.encode, Struct.encode)
         self.assertIs(Signed.decode.__func__, Struct.decode.__func__)
         self.assertEqual(bytes(Signed.decode(b'\x80')), b'\x80')
@@ -95,14 +95,14 @@ class DecoratorTests(TestCase):
         class Packet(Header):
             fields = [*Header.fields, 'tail' / UInt8]
 
-        self.assertIs(structjit.sjit(Header, directory=self.directory), Header)
+        self.assertIs(structjit.complie_struct(Header, directory=self.directory), Header)
         obj = Packet(n=1, tail=2)
         self.assertEqual(bytes(obj), b'\x01\x02')
         self.assertIs(type(Packet.decode(bytes(obj))), Packet)
 
     def test_disk_hit_rebinds_classes_and_defaults(self):
         def make(default):
-            @structjit.sjit(directory=self.directory)
+            @structjit.complie_struct(directory=self.directory)
             class Marker(Struct):
                 fields = ['kind' / UInt8(default=default)]
 
@@ -120,14 +120,20 @@ class DecoratorTests(TestCase):
             class Child(Struct):
                 fields = ['n' / width]
 
-            @structjit.sjit(directory=self.directory)
+            @structjit.complie_struct(directory=self.directory)
             class Packet(Struct):
                 fields = ['item' / Child]
 
             return Packet
 
         short, wide = make(UInt8), make(UInt16)
-        self.assertNotEqual(short._encoder.native.path, wide._encoder.native.path)
-        self.assertNotEqual(short._decoder.native.path, wide._decoder.native.path)
+        for previous, current in (
+            (short._encoder, wide._encoder),
+            (short._decoder, wide._decoder),
+        ):
+            self.assertEqual(previous.native.path, current.native.path)
+            self.assertNotEqual(previous.native.fingerprint, current.native.fingerprint)
+            self.assertFalse(current.native.hit)
+        self.assertEqual(list(self.directory.iterdir()), [wide._encoder.native.path])
         self.assertEqual(bytes(short(item={'n': 1})), b'\x01')
         self.assertEqual(bytes(wide(item={'n': 1})), b'\x00\x01')

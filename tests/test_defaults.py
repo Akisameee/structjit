@@ -1,4 +1,4 @@
-from structjit import MANY, Assert, Struct, UInt8, UInt16, countof, sizeof, sjit, this
+from structjit import MANY, Assert, Struct, UInt8, UInt16, complie_struct, countof, sizeof, this
 from structjit.llvm import compile_encoder
 from tests.support import CodecTestCase
 
@@ -27,7 +27,7 @@ class Defaults(CodecTestCase):
             calls.append(None)
             return []
 
-        @sjit(directory=self.directory)
+        @complie_struct(directory=self.directory)
         class Packet(Struct):
             fields = ['items' / (UInt8 * MANY)(default_factory=make)]
 

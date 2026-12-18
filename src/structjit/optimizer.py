@@ -11,7 +11,10 @@ from .analysis.constraints import Facts, FieldFacts, RepeatBounds
 from .analysis.domain import LIMIT, Interval, Measurements, measure
 from .analysis.expressions import Attr, Ref
 from .expr import Expr, ExprOp, conjunction, rewrite, structural_key
-from .ir import Block, Edge, Graph, OpType, ResultType, Role, Site, WireType
+from .ir import (
+    AdvanceOp, InitOp, Op, OpType, SetOp, SiteOp,
+    Block, Edge, Graph, ResultType, Role, Site, WireType,
+)
 from .nodes import StructNode
 
 __all__ = ['Facts', 'FieldFacts', 'Interval', 'analyze', 'optimize', 'optimize_plans']
@@ -21,15 +24,26 @@ type Length = tuple[str, int | Expr]
 _CTX = Expr(ExprOp.CONTEXT)
 
 
-def _fold(expr: object, known: Measurements):
+def _fold(op: Op, known: Measurements) -> Op:
     """The solver's future constraints must never become replacement values."""
+    if isinstance(op, (SetOp, AdvanceOp)):
+        if op.wire.type is not WireType.BYTES:
+            return op
+    elif not isinstance(op, InitOp):
+        return op
+
     def fold(term: Expr) -> int | Expr | None:
         if term._op in (ExprOp.BUFFER, ExprOp.BYTE_BITS):
             return None
         exact = measure(term, known).literal
         return exact if exact is not None and exact < LIMIT else term
 
-    return rewrite(expr, fold)
+    inputs = tuple(rewrite(arg, fold) for arg in op.inputs)
+    if all(a is b for a, b in zip(inputs, op.inputs, strict=True)):
+        return op
+    if isinstance(op, InitOp):
+        return InitOp(op.site, inputs, op.origin)
+    return type(op)(op.site, op.wire, inputs, op.origin)
 
 
 def _bound(expr: int | Expr | None, domains: Measurements) -> int | None:
@@ -39,7 +53,7 @@ def _bound(expr: int | Expr | None, domains: Measurements) -> int | None:
 
 def _apply(
     plan: Graph,
-    inputs: dict[tuple[int, int], tuple],
+    replacements: dict[tuple[int, int], Op],
     guards: dict[tuple[OpType, int], Expr],
     heads: set[int],
 ) -> Graph:
@@ -50,10 +64,9 @@ def _apply(
         dest = number
         ops = []
         for offset, op in enumerate(block.ops):
-            if (number, offset) in inputs:
-                op = replace(op, inputs=inputs[number, offset])
+            op = replacements.get((number, offset), op)
             ops.append(op)
-            guard = guards.get((op.type, op.site.id)) if op.site is not None else None
+            guard = guards.get((op.type, op.site.id)) if isinstance(op, (InitOp, SiteOp)) else None
             if guard is not None:
                 if offset + 1 == len(block.ops) and len(block.edges) == 1:
                     edge = block.edges[0]
@@ -244,30 +257,26 @@ def optimize(plan: Graph) -> Graph:
     facts = analyze(plan)
     guards = dict(_field_guards(plan, facts)) if facts.feasible and not plan.encoding else {}
     lengths = _lengths(plan, facts) if facts.feasible else {}
-    inputs = {}
+    replacements: dict[tuple[int, int], Op] = {}
     heads = set()
     for number, block in enumerate(plan.blocks):
-        for offset, op in enumerate(block.ops):
-            args = op.inputs
-            if facts.constants and args and (op.wire is None or op.wire.type is WireType.BYTES):
-                args = tuple(_fold(arg, facts.constants) for arg in args)
-            if op.type is OpType.INIT and facts.feasible:
+        for offset, original in enumerate(block.ops):
+            op = _fold(original, facts.constants) if facts.constants else original
+            if isinstance(op, InitOp) and facts.feasible:
                 site = op.site
-                assert site is not None
-                args, entry, suffix = _repeat(plan, facts, site, args, lengths[site.id].values())
+                bounds, entry, suffix = _repeat(plan, facts, site, op.inputs, lengths[site.id].values())
                 if entry is not None:
                     guards[OpType.INIT, site.id] = entry
                 if suffix is not None:
                     item, = plan.results[site.id].parts
                     guards[OpType.LEAVE, item] = suffix
-                if op.inputs[1] is None and args[1] is not None:
+                if op.inputs[1] is None and bounds[1] is not None:
                     heads.add(block.edges[0].target)
-            if args is not op.inputs and any(
-                a is not b
-                for a, b in zip(args, op.inputs, strict=True)
-            ):
-                inputs[number, offset] = args
-    return _apply(plan, inputs, guards, heads) if inputs or guards else plan
+                if bounds[0] is not op.inputs[0] or bounds[1] is not op.inputs[1]:
+                    op = replace(op, inputs=bounds)
+            if op is not original:
+                replacements[number, offset] = op
+    return _apply(plan, replacements, guards, heads) if replacements or guards else plan
 
 
 def optimize_plans(plans: Mapping[StructNode, Graph]) -> dict[StructNode, Graph]:

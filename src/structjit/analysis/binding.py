@@ -56,7 +56,9 @@ class ExprInfo:
 @dataclass(frozen=True, slots=True)
 class StructAnalysis:
     names: tuple[str | None, ...]
+    parent_fields: tuple[str, ...]
     children: tuple[StructNode, ...]
+    arguments: tuple[tuple[int, ...], ...]
     expressions: MappingProxyType[int, ExprInfo]
     constraints: Constraints
     size: Measure
@@ -170,6 +172,17 @@ class _Layout:
         self.results[site] = result
         return site
 
+    def child_arguments(self, child: StructAnalysis) -> tuple[int, ...]:
+        indices = []
+        for name in child.parent_fields:
+            index = self.scope.indices.get(name)
+            if index is None:
+                raise NameError(f'{self.scope.root.__name__}: unknown field parent.{name}')
+            if not self.shapes[self.field_sites[index]].scalar:
+                raise TypeError(f'{self.scope.root.__name__}: parent.{name} must be an integer field')
+            indices.append(index)
+        return tuple(indices)
+
     def build(self) -> StructAnalysis:
         self.summaries = tuple(analyze_struct(child) for child in self.child_ids)
         self._propagate_formulas()
@@ -187,7 +200,8 @@ class _Layout:
             MappingProxyType({site: tuple(checks) for site, checks in self.checks.items()}),
         )
         return StructAnalysis(
-            tuple(field.name for field in self.scope.fields), tuple(self.child_ids),
+            tuple(field.name for field in self.scope.fields), tuple(self.scope.parent_fields),
+            tuple(self.child_ids), tuple(self.child_arguments(child) for child in self.summaries),
             MappingProxyType(expressions), constraints, Measure(total, fixed),
         )
 

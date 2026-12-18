@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
+import sys
 import zlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
 from ..errors import DecodeError, EncodeError
 from ..expr import MISSING, structural_key
 from ..fields import Struct
-from ..ir import Graph, OpType, bind_graph
+from ..ir import AdvanceOp, Graph, OpType, ReturnOp, SetOp, bind_graph
 from ..ir.lower import BoundGraph
 from ..nodes import StructNode
 from ..optimizer import optimize_plans
 
-# Bump for incompatible code generation, reference recipes, or record layouts.
+# Bump for incompatible code generation or reference recipes.
 ABI = 12
-_HEADER = struct.Struct('>II')
+_MAGIC = b'SJC\x01'
+_HEADER = struct.Struct('>4sI')  # Magic and encoder length. Decoder follows to EOF.
+_LENGTHS = struct.Struct('>II')  # Reference table and compressed IR lengths.
 _FIXED = {
     'missing': MISSING,
     'none': None,
@@ -63,7 +69,7 @@ class Layout:
             if not issubclass(cls, Struct) or cls is Struct or cls.__new__ is not object.__new__:
                 raise NotImplementedError('LLVM requires a plain Struct with its original layout')
             self.ids[cls] = len(self.ids)
-            bound = bind_graph(cls, encoding=encoding)
+            bound = bind_graph(cls, encoding=encoding, nested=cls is not root)
             self.bindings[cls] = bound
             self.plans[cls] = bound.graph
             pending.extend(reversed(bound.children))
@@ -100,16 +106,15 @@ class Layout:
         for block in plan.blocks:
             ops = []
             for op in block.ops:
-                site = op.site
-                location = None if site is None else site.id
+                location = None if isinstance(op, ReturnOp) else op.site.id
                 if op.type is OpType.ENTER:
-                    assert site is not None
+                    site = op.site
                     args = (site.role.name, site.index, site.name, site.default_type.name)
                 else:
                     args = tuple(map(self._expr, op.inputs))
-                wire = op.wire
                 format_key = None
-                if wire is not None:
+                if isinstance(op, (SetOp, AdvanceOp)):
+                    wire = op.wire
                     format_key = (wire.type.name, wire.bits, wire.signed, wire.endian, wire.checked)
                 ops.append((op.type.name, location, args, format_key, op.origin))
             edges = tuple(
@@ -117,7 +122,7 @@ class Layout:
                 for edge in block.edges
             )
             blocks.append((ops, edges))
-        return plan.name, children, results, plan.entry, blocks
+        return plan.name, children, plan.parent_fields, plan.arguments, results, plan.entry, blocks
 
     def fingerprint(self, platform: tuple) -> str:
         return sha256(_json((ABI, platform, self.encoding, self.signature))).hexdigest()
@@ -146,17 +151,47 @@ class Layout:
         raise ValueError('invalid reference in codec cache')
 
 
+def path_for(cls: type[Struct], directory: str | os.PathLike[str] | None) -> Path:
+    module = sys.modules.get(cls.__module__)
+    source = getattr(module, '__file__', None)
+    name = cls.__module__
+    if directory is None:
+        directory = os.environ.get('STRUCTJIT_CACHE_DIR')
+    if directory is None:
+        parent = Path(source).parent if source else Path.cwd()
+        directory = parent / '__pycache__' / 'structjit'
+        if source:
+            name = Path(source).stem
+    elif name == '__main__' and source:
+        name = getattr(getattr(module, '__spec__', None), 'name', None) or Path(source).stem
+    # Local classes contain <locals>. Dynamic classes can also contain path separators.
+    return Path(directory) / quote(f'{name}.{cls.__qualname__}.sjc', safe='')
+
+
+def _read(path: Path, encoding: bool) -> bytes:
+    try:
+        with path.open('rb') as file:
+            magic, size = _HEADER.unpack(file.read(_HEADER.size))
+            if magic != _MAGIC or size + _HEADER.size > os.fstat(file.fileno()).st_size:
+                return b''
+            if encoding:
+                return file.read(size)
+            file.seek(size, os.SEEK_CUR)
+            return file.read()
+    except (FileNotFoundError, struct.error):
+        return b''
+
+
 def load(path: Path, fingerprint: str, layout: Layout) -> tuple[tuple, bytes, bytes] | None:
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
+    data = _read(path, layout.encoding)
+    if data[:32] != bytes.fromhex(fingerprint):
         return None
-    checksum, payload = data[:32], data[32:]
-    if sha256(bytes.fromhex(fingerprint) + payload).digest() != checksum:
+    checksum, payload = data[32:64], data[64:]
+    if sha256(data[:32] + payload).digest() != checksum:
         return None
     try:
-        refs_len, ir_len = _HEADER.unpack_from(payload)
-        start = _HEADER.size
+        refs_len, ir_len = _LENGTHS.unpack_from(payload)
+        start = _LENGTHS.size
         end = start + refs_len
         if end + ir_len >= len(payload):
             return None
@@ -167,19 +202,52 @@ def load(path: Path, fingerprint: str, layout: Layout) -> tuple[tuple, bytes, by
     return constants, payload[end:end + ir_len], payload[end + ir_len:]
 
 
-def save(path: Path, fingerprint: str, references: tuple, ir: str, obj: bytes) -> None:
+@contextmanager
+def _write_lock(directory: Path) -> Iterator[None]:
+    # Serialize only the read/merge/replace step, never LLVM compilation or cache hits.
+    if os.name == 'nt':
+        import msvcrt
+
+        flags = os.O_CREAT | os.O_RDWR | os.O_TEMPORARY
+        with os.fdopen(os.open(directory / '.sjc.lock', flags), 'r+b') as file:
+            msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+def save(
+    path: Path,
+    fingerprint: str,
+    encoding: bool,
+    references: tuple,
+    ir: str,
+    obj: bytes,
+) -> None:
     # Keep the diagnostic text available without parsing it on a warm start.
     refs = _json(references)
     text = zlib.compress(ir.encode(), level=1)
-    payload = _HEADER.pack(len(refs), len(text)) + refs + text + obj
-    checksum = sha256(bytes.fromhex(fingerprint) + payload).digest()
+    payload = _LENGTHS.pack(len(refs), len(text)) + refs + text + obj
+    key = bytes.fromhex(fingerprint)
+    record = key + sha256(key + payload).digest() + payload
     path.parent.mkdir(parents=True, exist_ok=True)
-    file = NamedTemporaryFile(dir=path.parent, delete=False)
-    temp = Path(file.name)
-    try:
-        with file:
-            file.write(checksum)
-            file.write(payload)
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+    with _write_lock(path.parent):
+        other = _read(path, not encoding)
+        encoder, decoder = (record, other) if encoding else (other, record)
+        file = NamedTemporaryFile(dir=path.parent, delete=False)
+        temp = Path(file.name)
+        try:
+            with file:
+                file.write(_HEADER.pack(_MAGIC, len(encoder)))
+                file.write(encoder)
+                file.write(decoder)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)

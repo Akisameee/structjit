@@ -1,6 +1,6 @@
 # structjit
 
-用 Python 声明二进制报文结构，支持位字段、条件分支、变长数据、重复和嵌套。默认使用 Python 编解码，给结构类加上 `@sjit` 即可使用 LLVM。
+用 Python 声明二进制报文结构，支持位字段、条件分支、变长数据、重复和嵌套。默认使用 Python 编解码，给结构类加上 `@complie_struct` 即可使用 LLVM。
 
 ## 快速开始
 
@@ -37,13 +37,13 @@ print(TLV.tree())
 
 ## LLVM 编解码
 
-在 64 位 CPython 上，`@sjit` 在类定义时编译两个方向。调用方式保持不变。
+在 64 位 CPython 上，`@complie_struct` 在类定义时编译两个方向。调用方式保持不变。
 
 ```python
-from structjit import Struct, UInt16, sjit
+from structjit import Struct, UInt16, complie_struct
 
 
-@sjit
+@complie_struct
 class Header(Struct):
     fields = ['length' / UInt16]
 
@@ -52,6 +52,8 @@ header = Header(length=258)
 assert header.encode() == bytes(header) == b'\x01\x02'
 assert Header.decode(bytes(header)).length == 258
 ```
+
+每个装饰类默认在源文件旁的 `__pycache__/structjit/` 下保存一个 `模块名.类限定名.sjc` 文件。编码与解码分别校验指纹，布局变化时更新同一文件。可用 `@complie_struct(directory=...)` 指定共享缓存目录。
 
 未装饰的子类继续使用 Python。只需要一个方向或希望保留原方法时，也可以单独编译。
 

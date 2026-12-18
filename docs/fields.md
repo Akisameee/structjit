@@ -273,6 +273,7 @@ assert bytes(Chain(a=9, c=7)) == bytes([9, 8, 7])
 | `assign` 或 `<<` | 同一结构内的字段及其测量值，允许在依赖就绪时回填 |
 | 显式 `Assert(expr)` | 当前路径已有的值，也可以等待同层后续标量和测量值 |
 | 子结构中的 `this` | 当前子结构的字段，每个重复元素拥有独立作用域 |
+| 子结构中的 `parent` | 直接父 Struct 在调用前已确定的整数字段 |
 
 表达式支持算术、移位、按位运算和比较。比如 `this.length + 1`、`this.flags >> 4`、`this.index < this.count`。操作数类型决定 `&`、`|`、`~` 的含义。
 
@@ -280,6 +281,42 @@ assert bytes(Chain(a=9, c=7)) == bytes([9, 8, 7])
 - `Field & Expr` 追加匹配约束，`Expr & Expr` 构造计算表达式。多次追加条件应当先分别转成布尔值再逻辑合取，不能把两个掩码的原始整数直接按位与。
 - 禁止 Field、Node 和 Expr 隐式转为 Python 布尔值。不要使用 `and`、`or`、`not` 或链式比较 `0 < A < 100`。区间使用 `gt=0, lt=100`。
 - 比较的优先级低于 `&` 和 `|`。用 `A & (this.x > 0)` 和 `(A == 1) | (B == 2)`。`@` 与 `*` 同级且左结合，`(A * MANY) @ p` 控制整个序列，`(A @ p) * MANY` 则可能原地无限重复。
+
+### 在子结构中读取父字段
+
+`parent.flags` 读取直接父 Struct 的 `flags`。Choice 和 Repeat 不改变这个作用域。可以把一起出现的长度和值放进一个子结构，在父结构中决定是否有内容，在子结构中选择长度字段的位宽。
+
+```python
+from structjit import Bytes, Struct, UInt8, UInt16, complie_struct, parent, sizeof, this
+
+
+class Content(Struct):
+    fields = [
+        'length' / (
+            (UInt16 << sizeof(this.data)) @ (parent.flags & 0x08)
+            | (UInt8 << sizeof(this.data))
+        ),
+        'data' / Bytes(this.length),
+    ]
+
+
+@complie_struct
+class TLV(Struct):
+    fields = [
+        'kind' / UInt8,
+        'flags' / UInt8,
+        'content' / Content @ (this.flags & 0x10),
+    ]
+
+
+raw = bytes(TLV(kind=1, flags=0x18, content=Content(data=b'abc')))
+assert raw == bytes.fromhex('01 18 0003 616263')
+assert TLV.decode(raw).content.length == 3
+```
+
+只装饰入口类 `TLV`。可以单独构造 `Content` 实例，但单独编解码或编译它会因缺少父结构而抛出 `NameError`。同一子结构可在多个父结构中使用。各调用方按名称绑定字段，字段在不同父结构中的顺序可以不同。
+
+父字段必须在调用前已经得到值，包括已经完成的回填。不能跨层等待尚未完成的赋值。当前只支持直接引用整数字段，`sizeof`、`countof` 等测量仍使用 `this`。解码结果不保存父对象引用。
 
 ### 重复元素的下标
 

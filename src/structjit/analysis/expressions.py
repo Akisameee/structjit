@@ -99,7 +99,7 @@ _LITERALS = {
     type(None): T.NONE, bool: T.BOOL, int: T.INT, float: T.FLOAT, bytes: T.BYTES, list: T.LIST,
 }
 _INTEGER_OPS = (
-    *FIELD_REFS, ExprOp.POS, ExprOp.INDEX_VAR, ExprOp.OFFSET,
+    *FIELD_REFS, ExprOp.POS, ExprOp.INDEX_VAR, ExprOp.OFFSET, ExprOp.PARENT,
     ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.BYTE_BITS, ExprOp.ALIGN_BITS,
 )
 _ARITHMETIC = (
@@ -149,11 +149,16 @@ class ExprScope:
             if f.name is not None
         }
         self.members: dict[StructNode, dict[str, Node]] = {}
+        self.parent_fields: dict[str, int] = {}
         self.bound: dict[int, tuple[Expr, tuple[Ref, ...], frozenset[ExprOp], list[Expr]]] = {}
         self.users: defaultdict[Ref, set[int]] = defaultdict(set)
 
     def _bind(self, term: Expr) -> Expr | None:
         op, args = term._op, term._args
+        if op == ExprOp.MEMBER and args[0]._op == ExprOp.PARENT:
+            name = args[1]
+            slot = self.parent_fields.setdefault(name, len(self.parent_fields))
+            return Expr(ExprOp.PARENT, (slot, name))
         if op in FIELD_REFS or (op == ExprOp.MEMBER and args[0]._op == ExprOp.THIS):
             name = args[0]._args[1] if op in FIELD_REFS else args[1]
             if name not in self.indices:
@@ -166,8 +171,8 @@ class ExprScope:
                 raise TypeError(f'branchof requires a choice field, got this.{name}')
             field = Expr(ExprOp.FIELD, (index, name))
             return field if op == ExprOp.MEMBER else Expr(op, (field,))
-        if op == ExprOp.THIS:
-            raise NameError('this requires a field name')
+        if op in (ExprOp.THIS, ExprOp.PARENT):
+            raise NameError(f'{op} requires a field name')
         return None
 
     def resolve(self, expr: int | Expr):

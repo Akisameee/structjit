@@ -3,11 +3,15 @@
 from ..analysis.domain import Result, ResultType
 from ..nodes import StructNode
 from .lower import bind_graph
-from .model import Block, DefaultType, Edge, Graph, Op, OpType, Role, Site, Wire, WireType
+from .model import (
+    AdvanceOp, InitOp, Op, OpType, ReturnOp, SetOp, SiteOp,
+    Block, DefaultType, Edge, Graph, Role, Site, Wire, WireType,
+)
 
 __all__ = [
-    'Block', 'DefaultType', 'Edge', 'Graph', 'Op', 'OpType', 'Result', 'ResultType', 'Role',
-    'Site', 'Wire', 'WireType', 'bind_graph', 'graph',
+    'AdvanceOp', 'Block', 'DefaultType', 'Edge', 'Graph', 'InitOp', 'Op', 'OpType', 'Result',
+    'ResultType', 'ReturnOp', 'Role', 'SetOp', 'Site', 'SiteOp', 'Wire', 'WireType',
+    'bind_graph', 'graph',
 ]
 
 

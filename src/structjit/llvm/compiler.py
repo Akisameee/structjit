@@ -4,13 +4,12 @@ import ctypes as ct
 import os
 import sys
 from collections.abc import Callable
-from pathlib import Path
 
 from llvmlite import ir
 
 from ..errors import DecodeError, EncodeError
 from ..fields import Struct
-from ..ir import DefaultType
+from ..ir import DefaultType, OpType
 from ..nodes import StructNode
 from .build import BuildEmitter
 from .cache import Layout
@@ -146,7 +145,7 @@ class Compiler:
             shape
             for shape, plan in self.plans.items()
             if encoding and any(
-                op.site is not None and op.site.default_type is DefaultType.FACTORY
+                op.type is OpType.ENTER and op.site.default_type is DefaultType.FACTORY
                 for block in plan.blocks
                 for op in block.ops
             )
@@ -173,7 +172,8 @@ class Compiler:
     def declare(self, cls: StructNode) -> None:
         name = f'{len(self.scans)}_{self.plans[cls].name}'
         ctx = self.context.as_pointer()
-        scan = function(self.module, 'scan_' + name, I32, ctx, I64, I64, I1)
+        parameters = (I64,) * len(self.plans[cls].parent_fields)
+        scan = function(self.module, 'scan_' + name, I32, ctx, I64, I64, I1, *parameters)
         scan.attributes.add('noinline')
         self.scans[cls] = scan
         if not self.encoding:
@@ -190,13 +190,9 @@ class _CompiledCodec[S: Struct]:
             raise RuntimeError('structjit requires 64-bit CPython')
         if not isinstance(cls, type) or not issubclass(cls, Struct) or cls is Struct:
             raise TypeError('expected a Struct subclass')
-        if directory is None:
-            source = getattr(sys.modules.get(cls.__module__), '__file__', None)
-            parent = Path(source).parent if source else Path.cwd()
-            directory = os.environ.get('STRUCTJIT_CACHE_DIR', parent / '__pycache__' / 'structjit')
         layout = Layout(cls, encoding=self.operation == 'encode')
         symbols = API | ENCODE_API if layout.encoding else API
-        self.native = NativeModule(layout, symbols, Path(directory), Compiler)
+        self.native = NativeModule(layout, symbols, directory, Compiler)
         setattr(self, self.operation, self.native.function(self.operation))
 
 

@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from llvmlite import ir
 
 from ..expr import MISSING, Expr, ExprOp
-from ..ir import DefaultType, Op, Role, Site, Wire, WireType
+from ..ir import DefaultType, Role, SetOp, Site, Wire, WireType
 from ..nodes import StructNode
 from .bits import transfer
 from .emitter import (
@@ -283,9 +283,8 @@ class EncodeEmitter(ScanEmitter):
             self.require(b.icmp_unsigned('==', supplied, number))
         return number
 
-    def assign(self, op: Op) -> None:
+    def assign(self, op: SetOp) -> None:
         site, wire = op.site, op.wire
-        assert site is not None and wire is not None
         target, source = op.inputs
         # The preceding SET usually produced this exact slot in the same block.
         if (
@@ -330,10 +329,9 @@ class EncodeEmitter(ScanEmitter):
         missing = b.icmp_unsigned('==', source, self.ref(MISSING))
         return self.unsigned(b.select(missing, self.ref(0), source), None)
 
-    def store_buffer(self, op: Op, cell: ir.Value, number: ir.Value) -> None:
+    def store_buffer(self, op: SetOp, cell: ir.Value, number: ir.Value) -> None:
         b = self.b
         wire = op.wire
-        assert wire is not None
         size = number if wire.type is WireType.BYTES else None
         start, end = self.span(op, op.inputs[0], size)
         if wire.type is WireType.BYTES:

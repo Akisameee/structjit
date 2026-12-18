@@ -3,10 +3,10 @@
 ## 用装饰器选择后端
 
 ```python
-from structjit import Struct, UInt16, sjit
+from structjit import Struct, UInt16, complie_struct
 
 
-@sjit
+@complie_struct
 class Header(Struct):
     fields = ['length' / UInt16]
 
@@ -17,9 +17,9 @@ assert Header.decode(bytes(header)).length == 258
 print(Header._encoder.native.hit, Header._decoder.native.hit)
 ```
 
-`@sjit` 在装饰时编译两个方向。都成功后才把结果放到当前类的 `_encoder`、`_decoder` 上并替换 `encode` 和 `decode`，包括类上自定义的同名方法。默认的 `__bytes__` 和 `decode_into` 会调用这些入口。编译失败直接抛出异常。可以用 `@sjit(directory=path)` 指定缓存目录。
+`@complie_struct` 在装饰时编译两个方向。都成功后才把结果放到当前类的 `_encoder`、`_decoder` 上并替换 `encode` 和 `decode`，包括类上自定义的同名方法。默认的 `__bytes__` 和 `decode_into` 会调用这些入口。编译失败直接抛出异常。可以用 `@complie_struct(directory=path)` 指定缓存目录。
 
-每个类独立选择后端。未装饰的子类使用 Python，装饰父结构也不会修改嵌套结构的公共方法。父图中需要的子图随父图一起编译。类定义完成后布局被冻结。修改布局时定义新的子类，并在需要原生编解码的子类上添加 `@sjit`。
+每个类独立选择后端。未装饰的子类使用 Python，装饰父结构也不会修改嵌套结构的公共方法。父图中需要的子图随父图一起编译。类定义完成后布局被冻结。修改布局时定义新的子类，并在需要原生编解码的子类上添加 `@complie_struct`。
 
 ## 单独编译
 
@@ -47,7 +47,7 @@ assert encoder.encode(obj) == bytes.fromhex('01 02 03 ff')
 
 ## LLVM 优化级别
 
-在仓库根目录运行 `uv run --locked python benchmarks/llvm_passes.py`。脚本固定优化后的搜索图、CPU 特性和目标机器的代码生成设置，比较跳过模块优化的基线和 LLVM 的 O1、O2、O3 模块优化流水线。基线直接从已验证的 LLVM IR 生成目标文件，保留目标机器默认的 `opt=2`。每种流水线单独计算缓存指纹，`native.ir` 始终保留运行 LLVM 优化前的文本。`@sjit`、`compile_encoder` 和 `compile_decoder` 默认使用 O3，只有内部 `NativeModule` 提供级别参数。如果只有旧的基线缓存，首次使用时会另行编译 O3 版本。只有后端 ABI 和指纹匹配时才会复用已有缓存。
+在仓库根目录运行 `uv run --locked python benchmarks/llvm_passes.py`。脚本固定优化后的搜索图、CPU 特性和目标机器的代码生成设置，比较跳过模块优化的基线和 LLVM 的 O1、O2、O3 模块优化流水线。基线直接从已验证的 LLVM IR 生成目标文件，保留目标机器默认的 `opt=2`。每种流水线单独计算缓存指纹，`native.ir` 始终保留运行 LLVM 优化前的文本。`@complie_struct`、`compile_encoder` 和 `compile_decoder` 默认使用 O3，只有内部 `NativeModule` 提供级别参数。如果只有旧的基线缓存，首次使用时会另行编译 O3 版本。只有后端 ABI 和指纹匹配时才会复用已有缓存。
 
 脚本先用 Python 的结果核对各组输出。热调用按轮次交替测试四组，每组取 12 轮中位数，分方向计算各用例加速比的几何平均。冷编译按模块取 4 次无缓存编译的中位数再求和，包含 LLVM IR 生成、编译、缓存写入和链接，排除构图。大小统计目标文件本身。
 
@@ -123,13 +123,17 @@ objdump -drw -Mintel --no-show-raw-insn dist/bit_io/Header/encode.o
 |---|---|---|
 | Struct 的 `_encode_graph`、`_decode_graph` | 两个方向的搜索图 | 同一个类再次构图，字段和长度约束元组没有更换 |
 | 装饰类的 `_encoder`、`_decoder` | 编译结果、原生入口和执行引擎 | 同一进程内反复编解码，调用时无需查磁盘 |
-| `__pycache__/structjit/*.fpobj` | 可重定位目标代码、引用绑定说明、压缩的 LLVM IR 和校验值 | 编译相同布局时可跨进程复用 |
+| `__pycache__/structjit/*.sjc` | 每个根结构一个文件，编码和解码各保存一份目标代码、引用绑定说明、压缩的 LLVM IR、指纹和校验值 | 编译相同布局时可跨进程复用 |
 
 可用 `encoder.native.ir` 和 `decoder.native.ir` 查看 LLVM IR。`native.path` 是目标文件路径，`native.hit` 记录这次编译是否复用了目标代码。目录优先使用显式的 `directory=`，其次使用 `STRUCTJIT_CACHE_DIR`，默认在类定义文件旁的 `__pycache__/structjit/`。只使用受信任的本地缓存目录。
 
+在默认目录中，`message.py` 中定义的 `TLV` 对应 `message.TLV.sjc`。嵌套类使用限定名，文件名中的特殊字符会转义。指定共享目录时使用完整模块名和类限定名，直接运行的脚本使用源文件名。行号、指纹、Python 版本和优化等级都不进入文件名。
+
+每个方向只保留最近写入的版本。单独调用 `compile_encoder` 或 `compile_decoder` 会保留另一方向的记录，读取时各自验证。同一工厂反复生成同名、不同布局的类时会轮流更新同一路径，已加载的类仍可继续使用自己的机器码。旧版散列文件、改名或删除类留下的文件需要另行清理。
+
 ### 跨进程加载
 
-[Layout](../src/structjit/llvm/cache.py) 按首次访问顺序给根图和子图编号。构图完成后运行[约束优化](search-ir.md#构图后的约束优化)，使用实际交给 LLVM 的图计算指纹。指纹包含编解码方向、结构名和字段名、各个块的操作和参数、表达式、子图编号、边的顺序和 `commit`。因此父图即便调用了同名子结构，子结构的整数位宽改变也会让缓存失效。键还包含后端 `ABI`、CPython 缓存标签及 ABI 标志、llvmlite 和 LLVM 版本、目标三元组、CPU 型号、特性和 LLVM IR 优化级别。文件名使用 SHA-256 的前 32 个十六进制字符。
+[Layout](../src/structjit/llvm/cache.py) 按首次访问顺序给根图和子图编号。构图完成后运行[约束优化](search-ir.md#构图后的约束优化)，使用实际交给 LLVM 的图计算指纹。指纹包含编解码方向、结构名和字段名、各个块的操作和参数、表达式、子图编号、边的顺序和 `commit`。因此父图即便调用了同名子结构，子结构的整数位宽改变也会让缓存失效。键还包含后端 `ABI`、CPython 缓存标签及 ABI 标志、llvmlite 和 LLVM 版本、目标三元组、CPU 型号、特性和 LLVM IR 优化级别。各方向记录内保存完整的 SHA-256 指纹。指纹不匹配时只重新编译当前方向，更新同一个文件。
 
 [NativeModule](../src/structjit/llvm/jit.py) 在生成 LLVM IR 前查询磁盘。首次编译时，生成的指令按槽号从元组里取 Python 对象。磁盘中每个槽只记录如何找到对应对象。
 
@@ -149,7 +153,7 @@ objdump -drw -Mintel --no-show-raw-insn dist/bit_io/Header/encode.o
 
 命中时仍然要构建搜索图、计算指纹、重建引用元组并用 MCJIT 链接当前解释器的 CPython 符号。此时跳过编解码器 LLVM IR 的生成、解析、验证和目标代码生成。访问 `native.ir` 时才解压诊断文本。解码仍然只在完整匹配成功后构造结果对象。
 
-一个文件包含一次编译所需的全部缓存数据。写入使用同目录临时文件和原子替换。校验覆盖完整指纹和文件内容，文件损坏或错放时会重新编译。校验无法防止恶意篡改。修改代码生成规则、调用约定、结果区布局、引用绑定或文件格式时，若旧缓存不再兼容，要递增 [cache.py](../src/structjit/llvm/cache.py) 中的 `ABI`。
+文件头记录格式版本和编码记录的字节数，其余部分为解码记录。两个方向都可以单独存在。写入时加锁，重新读取另一方向的记录并合并，通过同目录临时文件原子替换。各方向独立校验完整指纹和记录内容，损坏或错放的记录会重新编译。校验无法防止恶意篡改。修改文件格式时更新 [cache.py](../src/structjit/llvm/cache.py) 中的 `_MAGIC`，对代码生成规则、调用约定、结果区布局或引用绑定做不兼容修改时递增 `ABI`。
 
 ## 编码与回溯
 
@@ -189,7 +193,7 @@ assert encode(SizedPair(items=[Child(n=1), Child(n=2)])) == bytes.fromhex('01 00
 
 - 面向 64 位 CPython。原生解码入口接受 bytes，装饰器也会将 bytearray 和 memoryview 转成 bytes。解码结果为首个完整匹配的普通 Struct 实例。对象分配跳过初始化，要求使用默认的 `__new__`。`decode_into` 在所选后端解码成功后更新原对象。
 - 支持 1 到 63 位无符号整数，大端任意位宽，小端支持单字节以内及整字节宽度。字节串的起点须按字节对齐。支持条件分支、重复、嵌套 Struct、对齐、填充和长度断言。
-- 表达式支持前序标量引用、当前标量、`branchof`、`sizeof`、`bitsizeof`、`countof`、`pos`、重复元素下标 `i`、比较、按位运算、常量位移（0 至 62 位）、加法、乘法和正整数常量除数的整除与取模。重复结果支持与空列表比较和首项标量访问。数值域为非负的有符号 64 位范围。前向引用支持赋值以及同一 Struct 内可延迟的 `match` 和 `Assert`。暂未覆盖有符号字段、任意索引和完整 Expr。
+- 表达式支持前序标量引用、直接父结构的整数字段、当前标量、`branchof`、`sizeof`、`bitsizeof`、`countof`、`pos`、重复元素下标 `i`、比较、按位运算、常量位移（0 至 62 位）、加法、减法、乘法和正整数常量除数的整除与取模。重复结果支持与空列表比较和首项标量访问。数值域为非负的有符号 64 位范围。减法产生负数时抛出 `OverflowError`，需要回溯时可先用 `Assert` 检查被减数不小于减数。前向引用支持赋值以及同一 Struct 内可延迟的 `match` 和 `Assert`。暂未覆盖有符号字段、任意索引和完整 Expr。
 - 不支持的声明会报告编译错误。Python 和 LLVM 都会拒绝仍定义旧版 `next()` 的扩展。依赖运行时位置的限制如 Bytes 未对齐，在执行时抛出异常。不会自动回退到 Python。普通匹配失败会回溯，内存分配和表达式错误直接传播。
 - 每个结果头占 40 字节，回溯记录在解码时占 40 字节、编码时占 48 字节，另有字段索引、元素计数与预留容量。多解输入仍可能产生指数级搜索，动态次数和总内存还没有独立的资源上限。
 

@@ -4,12 +4,34 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from structjit import OPTIONAL, Assert, Bytes, Node, Repeat, Struct, UInt8, UInt16, this, value
-from structjit.ir import OpType, graph
+from structjit.ir import AdvanceOp, InitOp, OpType, ReturnOp, SetOp, SiteOp, graph
 from structjit.llvm import compile_decoder, compile_encoder
 from structjit.nodes import ChoiceNode, EmptyNode
 
 
 class LoweringTests(TestCase):
+    def test_operation_shapes(self):
+        class Child(Struct):
+            fields = ['x' / UInt8]
+
+        class Packet(Struct):
+            fields = ['n' / UInt8, 'children' / Child * this.n]
+
+        for encoding in (False, True):
+            plan = graph(Packet, encoding=encoding)
+            ops = {op.type: op for block in plan.blocks for op in block.ops}
+            self.assertEqual(set(ops), set(OpType))
+            self.assertIsInstance(ops[OpType.RETURN], ReturnOp)
+            self.assertFalse(hasattr(ops[OpType.RETURN], 'site'))
+            self.assertIsInstance(ops[OpType.SET], SetOp)
+            self.assertIsInstance(ops[OpType.ADVANCE], AdvanceOp)
+            self.assertIsInstance(ops[OpType.INIT], InitOp)
+            for kind in (OpType.ENTER, OpType.LEAVE, OpType.FINISH, OpType.CALL, OpType.RESUME):
+                self.assertIsInstance(ops[kind], SiteOp)
+                self.assertFalse(hasattr(ops[kind], 'wire'))
+            with self.assertRaises(TypeError):
+                SiteOp(OpType.SET, plan.fields[0])
+
     def test_patch_uses_the_reserved_integer_format(self):
         class Packet(Struct):
             fields = ['copy' / UInt16(endian='little') << this.tail, 'tail' / UInt16]
@@ -19,7 +41,7 @@ class LoweringTests(TestCase):
             op
             for block in plan.blocks
             for op in block.ops
-            if op.site is plan.fields[0] and op.wire is not None
+            if isinstance(op, (AdvanceOp, SetOp)) and op.site is plan.fields[0]
         ]
         self.assertEqual([op.type for op in ops], [OpType.ADVANCE, OpType.SET, OpType.SET])
         self.assertIs(ops[0].wire, ops[1].wire)

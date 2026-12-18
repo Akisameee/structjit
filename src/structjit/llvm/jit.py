@@ -7,7 +7,7 @@ import sys
 import zlib
 from collections.abc import Callable, Iterable
 from functools import cached_property
-from pathlib import Path
+from os import PathLike
 from typing import TYPE_CHECKING
 
 import llvmlite
@@ -54,15 +54,14 @@ class NativeModule:
         self,
         layout: cache.Layout,
         symbols: Iterable[str],
-        directory: Path,
+        directory: str | PathLike[str] | None,
         compiler_factory: Callable[[cache.Layout], Compiler],
         *,
         speed_level: int | None = 3,
     ) -> None:
         platform = PLATFORM if speed_level is None else (*PLATFORM, speed_level)
         self.fingerprint = layout.fingerprint(platform)
-        name = 'StructEncode' if layout.encoding else 'StructSearch'
-        self.path = directory / f'{name}-{self.fingerprint[:32]}.fpobj'
+        self.path = cache.path_for(layout.root, directory)
         record = cache.load(self.path, self.fingerprint, layout)
         self.hit = record is not None
         machine = TARGET.create_target_machine(cpu=CPU, features=FEATURES, jit=True)
@@ -85,7 +84,7 @@ class NativeModule:
                 obj = machine.emit_object(parsed)
             keys = tuple(compiler.references)
             self.constants = tuple(map(layout.resolve, keys))
-            cache.save(self.path, self.fingerprint, keys, self.ir, obj)
+            cache.save(self.path, self.fingerprint, layout.encoding, keys, self.ir, obj)
         else:
             self.constants, self._compressed_ir, obj = record
 

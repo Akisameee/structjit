@@ -189,9 +189,11 @@ class NativeOptimizerTests(CodecTestCase):
 
         raw = self.native(Packet, False)
         opt = self.native(Packet, True)
-        self.assertNotEqual(raw.path, opt.path)
+        self.assertEqual(raw.path, opt.path)
+        self.assertNotEqual(raw.fingerprint, opt.fingerprint)
         self.assertFalse(opt.hit)
         self.assertTrue(self.native(Packet, True).hit)
+        self.assertFalse(self.native(Packet, False).hit)
         self.assertTrue(self.native(Packet, False).hit)
 
     def test_enclosing_length_prunes_without_explicit_header(self):

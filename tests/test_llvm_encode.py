@@ -190,7 +190,7 @@ class EncoderTests(CodecTestCase):
         again = self.compile(Data)
         self.assertTrue(again.native.hit)
         decoder = compile_decoder(Data, directory=self.directory)
-        self.assertNotEqual(again.native.path, decoder.native.path)
+        self.assertEqual(again.native.path, decoder.native.path)
         encode = again.encode
         del again
         self.assertEqual(encode(Data(a=42)), b'*')

@@ -20,7 +20,48 @@ class CacheTests(TestCase):
         self.addCleanup(cache.cleanup)
         self.directory = Path(cache.name)
 
-    def test_llvm_pipelines_use_separate_cache_entries(self):
+    def test_named_file_preserves_both_directions_and_full_fingerprints(self):
+        class Header(Struct):
+            fields = ['n' / UInt8]
+
+        Header.__module__ = 'olsrv2.message'
+        Header.__qualname__ = 'Outer.Header'
+        path = self.directory / 'olsrv2.message.Outer.Header.sjc'
+        decoder = compile_decoder(Header, directory=self.directory)
+        self.assertEqual(decoder.native.path, path)
+        encoder = compile_encoder(Header, directory=self.directory)
+        self.assertEqual(encoder.native.path, path)
+        self.assertEqual(list(self.directory.iterdir()), [path])
+        for codec in (encoder, decoder):
+            self.assertIn(bytes.fromhex(codec.native.fingerprint), path.read_bytes())
+        self.assertTrue(compile_decoder(Header, directory=self.directory).native.hit)
+        self.assertTrue(compile_encoder(Header, directory=self.directory).native.hit)
+
+        Header.__module__ = 'other.message'
+        other = compile_encoder(Header, directory=self.directory)
+        self.assertNotEqual(other.native.path, path)
+        self.assertFalse(other.native.hit)
+
+    def test_default_cache_uses_source_name_for_main(self):
+        script = self.directory / 'message.py'
+        script.write_text("""
+from structjit import Struct, UInt8, complie_struct
+
+@complie_struct
+class TLV(Struct):
+    fields = ['kind' / UInt8]
+
+print(TLV._encoder.native.hit, TLV._decoder.native.hit)
+""")
+        env = os.environ.copy()
+        env.pop('STRUCTJIT_CACHE_DIR', None)
+        for expected in ('False False', 'True True'):
+            output = subprocess.check_output([sys.executable, str(script)], env=env, text=True)
+            self.assertEqual(output.strip(), expected)
+        folder = self.directory / '__pycache__' / 'structjit'
+        self.assertEqual(list(folder.iterdir()), [folder / 'message.TLV.sjc'])
+
+    def test_llvm_pipelines_replace_only_their_direction(self):
         class Packet(Struct):
             fields = ['n' / UInt8, 'items' / ((UInt8 | UInt16) * 2)[this.n]]
 
@@ -29,14 +70,14 @@ class CacheTests(TestCase):
         for encoding in (False, True):
             layout = Layout(Packet, encoding)
             symbols = API | ENCODE_API if encoding else API
-            paths = {}
+            fingerprints = set()
             for level in (None, 1, 2, 3):
                 for warm in (False, True):
                     module = NativeModule(
                         layout, symbols, self.directory, Compiler, speed_level=level,
                     )
                     self.assertEqual(module.hit, warm)
-                    paths[level] = module.path
+                    fingerprints.add(module.fingerprint)
                     if encoding:
                         self.assertEqual(module.function('encode')(obj), raw)
                     else:
@@ -45,13 +86,15 @@ class CacheTests(TestCase):
             compile_fn = compile_encoder if encoding else compile_decoder
             default = compile_fn(Packet, directory=self.directory).native
             self.assertTrue(default.hit)
-            self.assertEqual(default.path, paths[3])
+            self.assertEqual(default.path, module.path)
+            self.assertEqual(len(fingerprints), 4)
+            self.assertEqual(list(self.directory.iterdir()), [default.path])
 
     def test_hit_skips_compiler_and_rebinds_in_another_process(self):
         script = """
 import sys
 from structjit import (
-    DecodeError, EncodeError, Struct, UInt8, UInt16, countof, sizeof, sjit, this, value,
+    DecodeError, EncodeError, Struct, UInt8, UInt16, complie_struct, countof, sizeof, this, value,
 )
 from structjit.llvm import compiler
 from llvmlite import binding as llvm
@@ -74,7 +117,7 @@ def make():
             'n' / UInt8 | UInt16,
         ]
 
-    @sjit
+    @complie_struct
     class Frame(Struct):
         fields = [
             'count' / UInt8 << countof(this.items),
@@ -88,7 +131,7 @@ def make():
 
 Child, Frame = make()
 
-@sjit
+@complie_struct
 class Measured(Struct):
     fields = [
         'n' / UInt8 << sizeof(this.items),
@@ -153,15 +196,35 @@ else:
         class Header(Struct):
             fields = ['n' / UInt8]
 
-        first = compile_decoder(Header, directory=self.directory)
-        path = first.native.path
-        other = compile_encoder(Header, directory=self.directory).native.path.read_bytes()
-        for invalid in (b'', path.read_bytes()[:-1], other):
+        class Other(Struct):
+            fields = ['n' / UInt16]
+
+        path = compile_decoder(Header, directory=self.directory).native.path
+        other = compile_decoder(Other, directory=self.directory).native.path.read_bytes()
+        for invalid in (b'', path.read_bytes()[:-1], other, b'SJC\x01\xff\xff\xff\xff'):
             path.write_bytes(invalid)
             rebuilt = compile_decoder(Header, directory=self.directory)
             self.assertFalse(rebuilt.native.hit)
             self.assertEqual(rebuilt.decode(b'a').n, 97)
             self.assertTrue(compile_decoder(Header, directory=self.directory).native.hit)
+
+    def test_repair_preserves_the_other_direction(self):
+        class Header(Struct):
+            fields = ['n' / UInt8]
+
+        encoder = compile_encoder(Header, directory=self.directory)
+        decoder = compile_decoder(Header, directory=self.directory)
+        path = encoder.native.path
+        for codec, rebuild, untouched in (
+            (encoder, compile_encoder, compile_decoder),
+            (decoder, compile_decoder, compile_encoder),
+        ):
+            data = bytearray(path.read_bytes())
+            offset = data.index(bytes.fromhex(codec.native.fingerprint))
+            data[offset + 32] ^= 1
+            path.write_bytes(data)
+            self.assertFalse(rebuild(Header, directory=self.directory).native.hit)
+            self.assertTrue(untouched(Header, directory=self.directory).native.hit)
 
     def test_fingerprint_includes_order_encoding_and_expression(self):
         def make(node):
@@ -181,11 +244,13 @@ else:
             UInt16[:2],
         ]
         for compile_fn in (compile_encoder, compile_decoder):
-            paths = {
-                compile_fn(make(node), directory=self.directory).native.path
+            modules = [
+                compile_fn(make(node), directory=self.directory).native
                 for node in layouts
-            }
-            self.assertEqual(len(paths), len(layouts))
+            ]
+            self.assertEqual(len({m.path for m in modules}), 1)
+            self.assertEqual(len({m.fingerprint for m in modules}), len(layouts))
+            self.assertFalse(any(m.hit for m in modules))
 
     def test_same_named_children_are_bound_by_position_and_shape(self):
         def child(node):

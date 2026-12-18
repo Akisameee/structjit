@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, TypeGuard
 from llvmlite import ir
 
 from ..expr import COMPARISONS, FIELD_REFS, Expr, ExprOp
-from ..ir import Edge, Op, OpType, ResultType, Role, Site, Wire, WireType
+from ..ir import (
+    AdvanceOp, InitOp, Op, OpType, ReturnOp, SetOp,
+    Edge, ResultType, Role, Site, Wire, WireType,
+)
 from ..nodes import StructNode
 from .bits import transfer
 from .emitter import (
@@ -54,7 +57,7 @@ class ScanEmitter(Emitter):
 
     def emit(self, root: StructNode) -> None:
         b = self.b
-        _, self.base, self.floor, resume = self.fn.args
+        _, self.base, self.floor, resume, *self.arguments = self.fn.args
         self.fn_root = root
         self.plan = plan = self.compiler.plans[root]
         self.fail = self.block('backtrack')
@@ -147,8 +150,7 @@ class ScanEmitter(Emitter):
                 b.position_at_end(following)
 
     def operation(self, op: Op) -> None:
-        kind, site = op.type, op.site
-        if kind is OpType.RETURN:
+        if isinstance(op, ReturnOp):
             if self.fn_root is self.compiler.root:
                 pos = self.get(POS)
                 if is_encoder(self):
@@ -157,18 +159,17 @@ class ScanEmitter(Emitter):
                     self.require(self.b.icmp_unsigned('==', pos, self.get(BITS)))
             self.b.ret(I32(1))
             return
-        assert site is not None
-        if op.wire is not None and op.wire.type is WireType.INTEGER:
+        site = op.site
+        if isinstance(op, (SetOp, AdvanceOp)) and op.wire.type is WireType.INTEGER:
             if op.wire.signed or not 1 <= op.wire.bits <= 63:
                 raise NotImplementedError(f'unsupported LLVM format {op.wire!r}')
-        if kind is not OpType.SET:
+        if not isinstance(op, SetOp):
             self.last_value = None
-        if kind is OpType.ENTER:
+        if op.type is OpType.ENTER:
             self.enter(site)
-        elif kind is OpType.LEAVE:
+        elif op.type is OpType.LEAVE:
             self.leave(site)
-        elif kind is OpType.ADVANCE:
-            assert op.wire is not None
+        elif isinstance(op, AdvanceOp):
             if self.pending_end is None:
                 start = self.get(POS)
                 width = self.width(op.wire, op.inputs)
@@ -178,9 +179,9 @@ class ScanEmitter(Emitter):
                 assert previous == site.id
                 self.pending_end = None
             self.set(POS, end)
-        elif kind is OpType.SET:
+        elif isinstance(op, SetOp):
             self.assign(op)
-        elif kind is OpType.INIT:
+        elif isinstance(op, InitOp):
             low, high = op.inputs
             low = self.expr(low)
             high = I64(-1) if high is None else self.expr(high)
@@ -192,12 +193,12 @@ class ScanEmitter(Emitter):
             self.write(cell, LOW, low)
             self.write(cell, HIGH, high)
             self.write(cell, COUNT, I64(0))
-        elif kind is OpType.FINISH:
+        elif op.type is OpType.FINISH:
             self.write(self.get(CUR), VALUE, self.read(self.get(TAPE, USED), -1))
-        elif kind in (OpType.CALL, OpType.RESUME):
-            self.child(self.target(site), kind is OpType.RESUME)
+        elif op.type in (OpType.CALL, OpType.RESUME):
+            self.child(site, op.type is OpType.RESUME)
         else:
-            raise NotImplementedError(kind)
+            raise NotImplementedError(op.type)
 
     def target(self, site: Site) -> StructNode:
         return self.compiler.layout.child(self.fn_root, self.plan.child_index(site))
@@ -241,13 +242,17 @@ class ScanEmitter(Emitter):
             self.write(self.reserve(TAPE, 1), 0, count)
         self.set(CUR, parent)
 
-    def child(self, target: StructNode, resume: bool) -> None:
+    def child(self, site: Site, resume: bool) -> None:
         b = self.b
         if not resume:
             b.store(self.get(STACK, USED), self.child_floor)
+        arguments = [
+            self.read(self.read(self.base, HEADER + index), VALUE)
+            for index in self.plan.arguments[self.plan.child_index(site)]
+        ]
         status = b.call(
-            self.compiler.scans[target],
-            [self.ctx, self.get(CUR), b.load(self.child_floor), I1(int(resume))],
+            self.compiler.scans[self.target(site)],
+            [self.ctx, self.get(CUR), b.load(self.child_floor), I1(int(resume)), *arguments],
         )
         with b.if_then(b.icmp_signed('<', status, I32(0)), likely=False):
             b.ret(status)
@@ -371,6 +376,8 @@ class ScanEmitter(Emitter):
             slot = self.read(self.base, HEADER + args[0]._args[0])
             absent = b.icmp_signed('==', self.read(slot, VALUE), I64(-1))
             return b.zext(absent, I64)
+        if op == ExprOp.PARENT:
+            return self.scalar(self.arguments[args[0]], missing)
         if op == ExprOp.FIELD:
             index, _ = args
             if not self.plan.shapes[self.plan.fields[index].id].scalar:
@@ -450,8 +457,14 @@ class ScanEmitter(Emitter):
             with b.if_then(b.icmp_unsigned('>=', left, limit), likely=False):
                 self.execution_error(OverflowError, 'expression exceeds the LLVM integer range')
             return b.shl(left, right)
-        if op in (ExprOp.ADD, ExprOp.MUL):
-            result = (b.sadd_with_overflow if op == ExprOp.ADD else b.smul_with_overflow)(left, right)
+        if op in (ExprOp.ADD, ExprOp.SUB, ExprOp.MUL):
+            # Operands and results are in [0, 2**63). Reject subtraction below zero.
+            calculate = {
+                ExprOp.ADD: b.sadd_with_overflow,
+                ExprOp.SUB: b.usub_with_overflow,
+                ExprOp.MUL: b.smul_with_overflow,
+            }[op]
+            result = calculate(left, right)
             with b.if_then(b.extract_value(result, 1), likely=False):
                 self.execution_error(OverflowError, 'expression exceeds the LLVM integer range')
             return b.extract_value(result, 0)
@@ -484,12 +497,11 @@ class ScanEmitter(Emitter):
         self.require(self.b.icmp_unsigned('<=', width, remaining))
         return self.b.add(start, width)
 
-    def span(self, op: Op, expr: Expr, size: ir.Value | None = None) -> tuple[ir.Value, ir.Value]:
+    def span(self, op: SetOp, expr: Expr, size: ir.Value | None = None) -> tuple[ir.Value, ir.Value]:
         """Check access before touching memory. Reuse the end for the next ADVANCE."""
         b = self.b
         offset, extent = expr._args
         wire = op.wire
-        assert wire is not None and op.site is not None
         if offset._op == ExprOp.POS:
             start = self.get(POS)
         else:
@@ -515,8 +527,7 @@ class ScanEmitter(Emitter):
                 self.execution_error(NotImplementedError, 'LLVM Bytes requires byte alignment')
         return start, end
 
-    def assign(self, op: Op) -> None:
-        assert op.wire is not None
+    def assign(self, op: SetOp) -> None:
         _, source = op.inputs
         if source._op == ExprOp.BUFFER:
             start, end = self.span(op, source)

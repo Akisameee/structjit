@@ -2,8 +2,9 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import ClassVar, Literal, get_args
 
-from ..analysis.constraints import Constraints
+from ..analysis.constraints import Constraints, RepeatBounds
 from ..analysis.domain import Result, Shape
 from ..expr import Expr, ExprOp
 from ..nodes import Endian
@@ -79,21 +80,63 @@ class Site:
     default_type: DefaultType = DefaultType.NONE
 
 
+SiteOpType = Literal[OpType.ENTER, OpType.LEAVE, OpType.FINISH, OpType.CALL, OpType.RESUME]
+_SITE_TYPES = get_args(SiteOpType)
+
+
 @dataclass(frozen=True, slots=True)
-class Op:
-    type: OpType
-    site: Site | None = None
-    inputs: tuple = ()
-    wire: Wire | None = None
+class SiteOp:
+    type: SiteOpType
+    site: Site
+    inputs: ClassVar[tuple[()]] = ()
+    origin: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        if self.type not in _SITE_TYPES:
+            raise TypeError(f'invalid SiteOp type: {self.type!r}')
+
+
+@dataclass(frozen=True, slots=True)
+class SetOp:
+    type: ClassVar[Literal[OpType.SET]] = OpType.SET
+    site: Site
+    wire: Wire
+    inputs: tuple[Expr, Expr]
     origin: str | None = None
 
-    def __post_init__(self):
-        if self.type is OpType.SET:
-            target, source = self.inputs
-            if not isinstance(target, Expr) or target._op not in (ExprOp.VALUE, ExprOp.BUFFER):
-                raise TypeError('SET requires a writable value or buffer')
-            if not isinstance(source, Expr):
-                raise TypeError('SET source must be an expression')
+    def __post_init__(self) -> None:
+        target, source = self.inputs
+        if not isinstance(target, Expr) or target._op not in (ExprOp.VALUE, ExprOp.BUFFER):
+            raise TypeError('SET requires a writable value or buffer')
+        if not isinstance(source, Expr):
+            raise TypeError('SET source must be an expression')
+
+
+@dataclass(frozen=True, slots=True)
+class AdvanceOp:
+    type: ClassVar[Literal[OpType.ADVANCE]] = OpType.ADVANCE
+    site: Site
+    wire: Wire
+    inputs: tuple[()] | tuple[int | Expr] = ()
+    origin: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InitOp:
+    type: ClassVar[Literal[OpType.INIT]] = OpType.INIT
+    site: Site
+    inputs: RepeatBounds
+    origin: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnOp:
+    type: ClassVar[Literal[OpType.RETURN]] = OpType.RETURN
+    inputs: ClassVar[tuple[()]] = ()
+    origin: ClassVar[None] = None
+
+
+type Op = SiteOp | SetOp | AdvanceOp | InitOp | ReturnOp
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +160,9 @@ class Graph:
     blocks: tuple[Block, ...]
     fields: tuple[Site, ...]
     children: tuple[str, ...]
+    parent_fields: tuple[str, ...]
+    # For each child, the local field indices to pass in its parent_fields order.
+    arguments: tuple[tuple[int, ...], ...]
     constraints: Constraints
     loop_limits: tuple[tuple[int, str, Expr | int], ...]
     entry: int = 0
@@ -141,23 +187,26 @@ class Graph:
             lines.append(f'B{i}')
             for op in block.ops:
                 label = op.type.name
-                site, wire = op.site, op.wire
-                if site is None:
+                if isinstance(op, ReturnOp):
                     lines.append('    ' + label)
                     continue
+                site = op.site
                 if op.type in (OpType.CALL, OpType.RESUME):
-                    label += ' ' + self.children[self.child_index(site)]
-                elif op.type is OpType.SET:
+                    target = self.child_index(site)
+                    label += ' ' + self.children[target]
+                    if args := self.arguments[target]:
+                        label += '(' + ', '.join(f'this.{self.fields[j].name}' for j in args) + ')'
+                elif isinstance(op, SetOp):
                     target, source = op.inputs
                     label += f' {target!r} ← {source!r}'
-                    if wire and (wire.signed or wire.endian != 'big'):
-                        label += f' [{wire.describe(())}]'
-                elif wire is not None:
-                    if op.type is OpType.ADVANCE and wire.type is WireType.INTEGER:
-                        label += f' {wire.bits}'
+                    if op.wire.signed or op.wire.endian != 'big':
+                        label += f' [{op.wire.describe(())}]'
+                elif isinstance(op, AdvanceOp):
+                    if op.wire.type is WireType.INTEGER:
+                        label += f' {op.wire.bits}'
                     else:
-                        label += ' ' + wire.describe(op.inputs)
-                elif op.type is OpType.INIT:
+                        label += ' ' + op.wire.describe(op.inputs)
+                elif isinstance(op, InitOp):
                     label += f' Repeat{op.inputs!r}'
                 elif op.type is OpType.ENTER:
                     if site.role is Role.FIELD:

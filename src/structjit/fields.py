@@ -212,20 +212,28 @@ class Struct(metaclass=StructNode):
 
 
 @overload
-def sjit[S: Struct](cls: type[S], *, directory: str | PathLike[str] | None = None) -> type[S]: ...
+def complie_struct[S: Struct](
+    cls: type[S],
+    *,
+    directory: str | PathLike[str] | None = None,
+) -> type[S]: ...
 
 
 @overload
-def sjit[S: Struct](
+def complie_struct[S: Struct](
     *,
     directory: str | PathLike[str] | None = None,
 ) -> Callable[[type[S]], type[S]]: ...
 
 
-def sjit(cls: type[Struct] | None = None, *, directory: str | PathLike[str] | None = None):
+def complie_struct(
+    cls: type[Struct] | None = None,
+    *,
+    directory: str | PathLike[str] | None = None,
+) -> type[Struct] | Callable[[type[Struct]], type[Struct]]:
     """Compile both directions at decoration time, only for this Struct class."""
     if cls is None:
-        return partial(sjit, directory=directory)
+        return partial(complie_struct, directory=directory)
 
     from .llvm import compile_decoder, compile_encoder
 
