@@ -17,10 +17,10 @@ class ConstraintsTests(TestCase):
             for encoding in (False, True):
                 with self.subTest(cls=cls, encoding=encoding):
                     plan = optimize(graph(cls, encoding=encoding))
-                    self.assertIn('ctx.size_bits +', str(plan))
+                    self.assertIn('bitsizeof(@1.start, pos) +', str(plan))
                     if cls is Assigned and encoding:
-                        self.assertIn('input_hint(this.n)', str(plan))
-                        self.assertIn('offset(this.n)', str(plan))
+                        self.assertIn('input_hint(@0.input)', str(plan))
+                        self.assertIn('buffer(@0.start,', str(plan))
 
     def test_decoding_size_relation_tightens_prior_value(self):
         class Packet(Struct):
@@ -38,19 +38,19 @@ class ConstraintsTests(TestCase):
                 'tail' / (UInt8 * MANY) & (value[0] > 0),
             ]
 
-        self.assertIn('ctx.size_bits +', str(optimize(graph(Packet))))
+        self.assertIn('bitsizeof(@1.start, pos) +', str(optimize(graph(Packet))))
 
     def test_size_assignment_supplies_decode_target_without_redundant_bounds(self):
         class Packet(Struct):
             fields = ['n' / UInt8 << sizeof(this.xs), 'xs' / (UInt8 | UInt16) * 4]
 
-        self.assertIn('ctx.size_bits +', str(optimize(graph(Packet))))
+        self.assertIn('bitsizeof(@1.start, pos) +', str(optimize(graph(Packet))))
 
     def test_nested_repeat_skips_unsupported_suffix_rewrite(self):
         class Packet(Struct):
             fields = ['n' / UInt8, 'xs' / ((UInt8 * this.n) * 4)[this.n]]
 
-        self.assertNotIn('ctx.size_bits +', str(optimize(graph(Packet, encoding=True))))
+        self.assertNotIn('bitsizeof(@1.start, pos) +', str(optimize(graph(Packet, encoding=True))))
 
     def test_relations_propagate_in_both_directions(self):
         class Packet(Struct):
@@ -84,9 +84,9 @@ class ConstraintsTests(TestCase):
         plan = optimize(raw)
         self.assertIs(graph(Packet), raw)
         self.assertIn('Repeat(0, None)', str(raw))
-        self.assertIn('this.n // 2', str(plan))
-        self.assertIn('ctx.i < ctx.hi', str(plan))
-        self.assertIn('this.n % 2', str(plan))
+        self.assertIn('@0.value // 2', str(plan))
+        self.assertIn('@1.i < @1.hi', str(plan))
+        self.assertIn('@0.value % 2', str(plan))
 
     def test_constant_inputs_use_only_prior_successes(self):
         class Data(Struct):
@@ -107,9 +107,9 @@ class ConstraintsTests(TestCase):
                 if op.type is OpType.ADVANCE and op.inputs
             ]
             self.assertEqual(inputs[0], 8)
-            self.assertEqual(repr(inputs[1]), 'this.n')
+            self.assertEqual(repr(inputs[1]), '@1.value')
             self.assertIn('buffer(pos, byte_bits(8))', str(plan))
-            self.assertIn('buffer(pos, byte_bits(this.n))', str(plan))
+            self.assertIn('buffer(pos, byte_bits(@1.value))', str(plan))
 
     def test_unsatisfiable_layout_still_compiles(self):
         class Impossible(Struct):
@@ -128,7 +128,7 @@ class ConstraintsTests(TestCase):
 
         for encoding in (False, True):
             plan = optimize(graph(Data, encoding=encoding))
-            self.assertIn('Bytes(this.n)', str(plan))
+            self.assertIn('Bytes(@0.value)', str(plan))
 
     def test_enclosing_bounds_limit_an_unannotated_repeat(self):
         class Block(Struct):
@@ -157,4 +157,4 @@ class ConstraintsTests(TestCase):
                 Assert(this.n < 1),
             ]
 
-        self.assertIn('this.n <= 0', str(optimize(graph(Data))))
+        self.assertIn('@0.value <= 0', str(optimize(graph(Data))))

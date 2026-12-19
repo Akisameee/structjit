@@ -9,8 +9,8 @@ from heapq import heappop, heappush
 
 from ..analysis.binding import ExprInfo, StructAnalysis
 from ..analysis.domain import ResultType
-from ..analysis.expressions import Attr, Ref, reference, references
-from ..expr import Expr, ExprOp, rewrite
+from ..analysis.expressions import Ref, reference, references
+from ..expr import Attr, Expr, ExprOp, rewrite
 from .model import Role, Site, Wire
 
 
@@ -215,10 +215,11 @@ class Assignments:
             ref = reference(term)
             if ref not in missing:
                 return None
-            args = term._args[0]._args
+            # The field's INPUT has not run yet. Read from the Struct input.
+            site = self.analysis.constraints.field_sites[ref.index]
             if ref.attr is Attr.COUNT:
-                return Expr(ExprOp.INPUT_COUNT, args)
-            size = Expr(ExprOp.INPUT_SIZE, args)
+                return Expr(ExprOp.INPUT_COUNT, (site,))
+            size = Expr(ExprOp.INPUT_SIZE, (site,))
             return size * 8 if term._op == ExprOp.BITSIZEOF else size
 
         return rewrite(expr, shortcut)

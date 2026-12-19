@@ -42,6 +42,22 @@ class CacheTests(TestCase):
         self.assertNotEqual(other.native.path, path)
         self.assertFalse(other.native.hit)
 
+    def test_changed_search_abi_replaces_both_directions(self) -> None:
+        from structjit.llvm import cache
+
+        class Rows(Struct):
+            fields = ['rows' / ((UInt8 | UInt16) * 2)]
+
+        for build in (compile_encoder, compile_decoder):
+            with patch.object(cache, 'ABI', cache.ABI - 1):
+                old = build(Rows, directory=self.directory).native
+            new = build(Rows, directory=self.directory).native
+            self.assertFalse(new.hit)
+            self.assertEqual(old.path, new.path)
+            self.assertNotEqual(old.fingerprint, new.fingerprint)
+        for build in (compile_encoder, compile_decoder):
+            self.assertTrue(build(Rows, directory=self.directory).native.hit)
+
     def test_default_cache_uses_source_name_for_main(self):
         script = self.directory / 'message.py'
         script.write_text("""

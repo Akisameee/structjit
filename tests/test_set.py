@@ -8,21 +8,80 @@ from structjit import (
     UInt8,
     UInt16,
     bitsizeof,
+    branchof,
+    i,
     pos,
     sizeof,
     this,
+    value,
 )
-from structjit.expr import Expr
+from structjit.expr import Expr, structural_key
 from structjit.ir import OpType, Role, SetOp, Site, Wire, WireType, graph
+from structjit.optimizer import optimize
 from tests.support import CodecTestCase
 
 
 class SetTests(CodecTestCase):
+    def test_bound_namespaces_survive_nested_choices_and_optimization(self) -> None:
+        class Packet(Struct):
+            fields = [
+                'tag' / (UInt8 | UInt16),
+                'n' / UInt8,
+                'rows' / ((UInt8(match=value > i) * (i + 1)) * this.n),
+                Assert(branchof(this.tag) == 1),
+            ]
+
+        for encoding in (False, True):
+            original = graph(Packet, encoding=encoding)
+            for plan in (original, optimize(original)):
+                tag, n, rows = plan.fields
+                inner = plan.sites[plan.results[rows.id].parts[0]]
+                item = plan.sites[plan.results[inner.id].parts[0]]
+                bounds = {
+                    op.site.id: structural_key(op.inputs[0])
+                    for block in plan.blocks
+                    for op in block.ops
+                    if op.type is OpType.INIT
+                }
+                guards = {
+                    structural_key(edge.guard)
+                    for block in plan.blocks
+                    for edge in block.edges
+                }
+                self.assertNotEqual(n.index, n.id)
+                self.assertEqual(bounds[rows.id], structural_key(n.value))
+                self.assertEqual(bounds[inner.id], structural_key(rows.i + 1))
+                self.assertIn(structural_key(item.value > inner.i), guards)
+                self.assertIn(structural_key(tag.branch == 1), guards)
+
+        raw = bytes.fromhex('01 02 02 01 01 02')
+        for encode, decode in self.codecs(Packet):
+            obj = decode(raw)
+            self.assertEqual(obj.rows, [[1], [1, 2]])
+            self.assertEqual(encode(obj), raw)
+
+    def test_later_bytes_reference_keeps_the_original_span(self) -> None:
+        class Packet(Struct):
+            fields = ['prefix' / UInt8, 'data' / Bytes(2), 'end' / UInt8, Assert(this.data == b'ab')]
+
+        class Bounded(Struct):
+            min_len = max_len = 3 + (value.data == b'ab')
+            fields = ['prefix' / UInt8, 'data' / Bytes(2), 'end' / UInt8]
+
+        for cls in (Packet, Bounded):
+            for encode, decode in self.codecs(cls):
+                raw = b'!ab.'
+                self.assertEqual(encode(decode(raw)), raw)
+                with self.assertRaises(DecodeError):
+                    decode(b'!ba.')
+
     def test_set_rejects_read_only_destinations(self):
         site = Site(0, Role.FIELD, 0, 'n')
         wire = Wire(WireType.INTEGER, 8)
-        with self.assertRaisesRegex(TypeError, 'writable'):
-            SetOp(site, wire, (pos, this.n))
+        other = Site(1, Role.FIELD, 1, 'm')
+        for dest in (pos, value, site.input, other.value):
+            with self.subTest(dest=dest), self.assertRaisesRegex(TypeError, 'writable'):
+                SetOp(site, wire, (dest, this.n))
 
     def test_set_is_an_op_and_the_span_is_an_operand(self):
         class Packet(Struct):
@@ -32,12 +91,14 @@ class SetTests(CodecTestCase):
             ops = graph(Packet, encoding=encoding).blocks[0].ops
             transfers = [op for op in ops if op.type is OpType.SET]
             self.assertEqual(
-                [op.type for op in ops[1:2 + len(transfers)]],
+                [op.type for op in ops if op.type not in (OpType.INPUT, OpType.RETURN)],
                 [OpType.SET] * len(transfers) + [OpType.ADVANCE],
             )
             self.assertEqual(
-                [(dst._op, src._op) for dst, src in (op.inputs for op in transfers)],
-                [('value', 'input'), ('buffer', 'value')] if encoding else [('value', 'buffer')],
+                [tuple(map(repr, op.inputs)) for op in transfers],
+                [('@0.value', '@0.input'), ('buffer(pos, 8)', '@0.value')]
+                if encoding
+                else [('@0.value', 'buffer(pos, 8)')],
             )
             span = transfers[-1].inputs[0 if encoding else 1]
             self.assertIsInstance(span, Expr)
@@ -88,16 +149,18 @@ class SetTests(CodecTestCase):
     def test_forward_bytes_bit_length(self):
         class Packet(Struct):
             fields = [
+                'tag' / (UInt8 | UInt16),
                 'bits' / UInt8 << bitsizeof(this.payload),
                 'payload' / Bytes(this.bits // 8),
             ]
 
-        raw = b'\x10ab'
+        self.assertIn('input_size(@4)', str(graph(Packet, encoding=True)))
+        raw = b'\x01\x10ab'
         for encode, decode in self.codecs(Packet):
-            self.assertEqual(encode(Packet(payload=b'ab')), raw)
+            self.assertEqual(encode(Packet(tag=1, payload=b'ab')), raw)
             self.assertEqual(decode(raw).bits, 16)
             with self.assertRaises(DecodeError):
-                decode(b'\x11ab')
+                decode(b'\x01\x11ab')
 
     def test_backfill_inside_a_non_byte_aligned_child(self):
         class Body(Struct):

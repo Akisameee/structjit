@@ -45,9 +45,9 @@ print(graph(Frame, encoding=True))
 [model.py](../src/structjit/ir/model.py) 定义执行器使用的数据。[lower.py](../src/structjit/ir/lower.py) 读取声明并生成图。每个块顺序执行零到多条操作，然后检查有序出边。
 
 ```text
-Graph(name, encoding, blocks, fields, children, constraints, loop_limits, entry=0)
+Graph(name, encoding, blocks, fields, sites, ends, children, parent_fields, arguments, constraints, loop_limits, entry=0)
 Block(ops, edges)
-Site(id, role, index, name, default_type)
+Site(id, role, index, name, default_type, parent)
 Op = SiteOp | SetOp | AdvanceOp | InitOp | ReturnOp
 Edge(target, guard=None, commit=False, origin=None)
 Result(type, parts, target)
@@ -57,6 +57,8 @@ Result(type, parts, target)
 |---|---|
 | `Graph.entry`、`Edge.target` | 本图内的块编号 |
 | `Graph.fields` | 本层字段对应的 Site，按字段下标排列，跳过独立 Assert |
+| `Graph.sites` | 按编号排列的所有声明位置，包含分支和重复项。`Site.parent` 是静态所属位置 |
+| `Graph.ends` | 每个位置成功后的块编号和块内指令偏移，供优化器插入条件 |
 | `Graph.children` | 局部子图名，供打印。调用和构造使用编号，允许同名子类 |
 | `Site` | 一次声明出现的位置。角色区分字段、分支和重复元素。下标在它的父级内有效 |
 | `Graph.results[site.id]` | 此处的候选如何转成对象。选择记录各分支编号，列表记录元素编号，结构记录局部子图编号 |
@@ -69,29 +71,35 @@ Result(type, parts, target)
 
 | 构造方式 | OpType | 操作数 |
 |---|---|---|
-| `SiteOp(type, site)` | ENTER、LEAVE、FINISH、CALL、RESUME | 无 |
+| `SiteOp(type, site)` | INPUT、APPEND、FINISH、CALL、RESUME | 无 |
 | `SetOp(site, wire, inputs, origin=None)` | SET | 两个表达式，按目标、来源排列 |
 | `AdvanceOp(site, wire, inputs=(), origin=None)` | ADVANCE | 整数使用空元组，Bytes、Padding、Align 分别提供字节数、位数、对齐单位 |
 | `InitOp(site, inputs, origin=None)` | INIT | 重复次数下限和上限，无上限时第二项为 `None` |
 | `ReturnOp()` | RETURN | 无 |
 
-只有 `SetOp` 和 `AdvanceOp` 持有 `wire`。`ReturnOp` 结束当前结构的搜索，没有 `site`。
+`AdvanceOp` 和涉及位流格式的 `SetOp` 带有 `wire`。纯变量赋值使用 `wire=None`。`ReturnOp` 结束当前结构的搜索，没有 `site`。
 
 ### SET、位区间与类型
 
-`SET` 是带写入效果的操作。两个操作数沿用 Expr，目标只能是可写的 `value` 或 `buffer`。构图器绑定记录编号，执行器在当前路径上找到具体记录。调度器用 `Ref(index, attr)` 标记字段属性依赖，执行器直接读取已绑定的 Expr。用户写的 `==` 仍然表示约束，`<<` 表示赋值。
+`SET` 将来源 Expr 写入当前 Site 的可写变量或 `buffer`。用户写的 `==` 表示约束，`<<` 表示赋值。
+
+静态调度用 `Ref(index, attr)` 表示字段属性依赖。生成指令时，`site.value`、`site.input`、`site.start`、`site.i` 和 `site.branch` 直接生成 `Expr(ExprOp.VAR, (site.id, attr))`。Python 和 LLVM 都用这对参数定位本次调用的变量。Expr 本身不保存运行时的值。
+
+例如 `fields = ['tag' / (UInt8 | UInt16), 'n' / UInt8]` 中，n 是序号 1 的字段。tag 和它的两个分支占用位置 0、1、2，所以 `this.n` 绑定到 `@3.value`。分支号 `branchof(this.tag)` 绑定到 `@0.branch`。重复引用同一个声明时，每处引用有自己的 Site。
+
+编码时，`@3.input` 读取 INPUT 已经取得的值。若需要提前测量尚未执行 INPUT 的后续字段，`input_count(@3)` 和 `input_size(@3)` 直接访问 Struct 输入，复用迭代器快照和默认工厂结果。
 
 `buffer(pos, n)` 表示当前 Struct 内从 `pos` 开始的 n 位，左闭右开。起点和长度都以位计。读写前检查输入边界或确保输出容量。普通读写使用当前游标，回填使用目标字段已记录的偏移。两者都不会移动游标。
 
 区间只确定位置和长度。`UInt16`、小端 `UInt16` 和 `Bytes(2)` 可以覆盖同一段 16 位。现阶段由 `Wire` 提供解释区间所需的格式，编译时选择读写代码，无需运行时 `typeof` 表达式或显式 `uint(buffer(...))`。LLVM 能否直接复制取决于格式与对齐情况。
 
-**当前边界**　`buffer`、`offset`、`assigned`、`byte_bits`、`align_bits` 是构图器生成的内部表达式，只支持下述读写场景。任意区间访问、用户自定义 Node 的读写接口和通用类型推导留待具体需求验证。
+**当前边界**　`buffer`、`assigned`、`byte_bits`、`align_bits` 是构图器生成的内部表达式，只支持下述读写场景。任意区间访问、用户自定义 Node 的读写接口和通用类型推导留待具体需求验证。
 
 `BoundGraph` 把图与本进程的根类、子类表、默认值表关联起来。图内没有声明节点。调用、构造和缓存重绑定共用编号。LLVM 在完整匹配后才执行对象构造代码，根据结果表选取匹配分支、遍历列表和调用子结构的构造函数。构图完成后编译和加载都无需重新读取 `Struct.fields`，见[隔离测试](../tests/test_lowering.py)。
 
-子图的 `parent_fields` 按首次引用顺序列出父字段名。父图的 `arguments[target]` 保存对应的本地字段编号，在每个调用点检查这些值是否就绪。Python 在进入子结构时保存参数元组。LLVM 为每个引用的字段增加一个整数形参，`CALL` 和 `RESUME` 都从调用方已确定的字段记录取值。这样同一子图可供不同父布局调用，回溯栈的格式保持不变。
+子图的 `parent_fields` 按首次引用顺序列出父字段名。父图的 `arguments[target]` 保存对应的本地字段编号，在每个调用点检查这些值是否就绪。Python 在进入子结构时保存参数元组。LLVM 为每个引用的字段传递整数及存在位，`CALL` 和 `RESUME` 都从调用方取值。同一子图可供不同父布局调用。
 
-块编号标记执行位置，结果槽标记数据。一个 Repeat 跨多个块，两个分支可以把结果交给同一个出口。两处复用 `UInt8` 的声明有各自的结果槽。循环体只构建一次，各次迭代的候选保存在运行时的不同记录中。原始 Python 对象上无需添加 ID。
+块编号标记执行位置，结果槽标记数据。一个 Repeat 跨多个块，两个分支可以把结果交给同一个出口。两处复用 `UInt8` 的声明有各自的结果槽。循环体只构建一次，迭代复用局部变量。已提交的元素由 Python 列表或 LLVM 解码结果区保留。原始 Python 对象上无需添加 ID。
 
 ### 方案 A 的操作和函数边界
 
@@ -99,38 +107,41 @@ Result(type, parts, target)
 
 | 操作 | 对位流的作用 |
 |---|---|
-| `ENTER` | 在记录中保存当前起点 START |
-| `SET` | 将来源写入候选记录或指定的位区间，保持游标不变 |
+| `INPUT` | 编码时取输入并应用默认值，保持游标不变 |
+| `SET` | 将来源写入局部变量或指定的位区间，保持游标不变 |
 | `ADVANCE` | 推进已检查的位数。单独使用时先检查边界或确保输出容量 |
 
-普通 `UInt16` 的读写顺序如下，省略记录的进入和退出操作。
+普通 `UInt16` 字段按以下顺序读写。
 
 ```text
 decode
-    SET value ← buffer(pos, 16)
+    SET @0.value ← buffer(pos, 16)
     ADVANCE 16
 
 encode
-    SET value ← input
-    SET buffer(pos, 16) ← value
+    INPUT
+    SET @0.value ← @0.input
+    SET buffer(pos, 16) ← @0.value
     ADVANCE 16
 ```
 
-对于 `'body' / Bytes(this.n)`，位区间是 `buffer(pos, byte_bits(this.n))`。普通区间访问与同一字段的 ADVANCE 相邻且在同一基本块内。Python 保存已求出的宽度，LLVM 复用已检查的终点。即使长度表达式依赖游标，也只求值一次。优化器改写长度时须同步改写两处。字节串长度与实际输入不符时，编码在扩容前拒绝候选。
+对于 `'body' / Bytes(this.n)`，若 n 的位置编号为 0，位区间是 `buffer(pos, byte_bits(@0.value))`。普通区间访问与同一字段的 ADVANCE 相邻且在同一基本块内。Python 和 LLVM 都复用已检查的终点。即使长度表达式依赖游标，也只求值一次。优化器改写长度时须同步改写两处。字节串长度与实际输入不符时，编码在扩容前拒绝候选。
 
-LLVM 生成器有两个仅在当前基本块内复用的临时值。假设从绝对位 24 编码一个值为 513 的 UInt16，`last_value` 保存第一条 SET 的目标表达式、候选记录下标和数值 513。下一条 SET 读取同一个表达式对象时可直接使用 513。Bytes 的数值槽保存长度，复制时仍从输入对象取得字节。访问区间 [24, 40) 之后，`pending_end` 保存当前位置的 Site 编号和已经检查过的绝对终点 40，随后 ADVANCE 直接将游标设为 40。解码也会复用区间终点。回填使用旧字段的 offset，不设置 pending_end。两者保存的是 LLVM 生成阶段的 SSA 引用，进入新基本块就清空。
+LLVM 用 Site 编号定位一次声明中的候选值。假设从绝对位 24 编码值为 513 的 UInt16，第一条 SET 将 513 绑定到这个 Site，第二条 SET 从同一 Site 取值。两条指令可以持有不同的 Expr 对象。对于 Bytes，这个数值是长度，复制时仍从输入对象取字节。回填目标可以是先前的字段，右侧表达式仍能读取当前候选。
+
+访问区间 [24, 40) 后，基本块内的 `pending_end` 保存 Site 编号和已经检查过的绝对终点 40，随后 ADVANCE 将游标设为 40。解码也会复用区间终点。回填使用目标字段的 `start`，不设置 `pending_end`。候选值能否跨基本块或检查点复用由[活跃性分析](llvm-search.md#候选值与恢复点)决定。
 
 宽度分析只统计 ADVANCE，回填不会重复计入。无约束的 Padding 和 Align 解码只需 ADVANCE，有约束时先读取填充值。编码仍写入填充值。Empty 只生成候选，不占位。
 
 Choice 和 Repeat 在调用方展开。只有 Struct 建立独立的图和字段作用域。调用方的 `Call` 取得第一个候选，`Resume` 恢复同一次调用。两者成功后都到达同一个分派块。
 
 ```text
-Edge(check_result, ctx.pending == 0, commit=True)
+Edge(check_result, @4.pending == 0, commit=True)
 Edge(check_result)
 Edge(resume_child)
 ```
 
-`ctx.pending == 0` 表示子调用栈底以上已无检查点。仍有备选时，第二条边会保存第三条边的位置。必须先保存，再检查调用处的长度和 match，否则首个候选在引用位置被否决后，子图中的下一条路径将无法正确恢复。子调用失败只能弹出自己的记录，异常直接传播。
+`@4.pending == 0` 表示子调用栈底以上已无检查点。仍有备选时，第二条边会保存第三条边的位置。必须先保存，再检查调用处的长度和 match，否则首个候选在引用位置被否决后，子图中的下一条路径将无法正确恢复。子调用失败只能弹出自己的记录，异常直接传播。
 
 ### 一条边如何执行
 
@@ -156,14 +167,14 @@ Edge(resume_child)
 
 | 图中的条件 | 读取的内容 |
 |---|---|
-| `ctx.i < ctx.lo` | 已提交的元素数与本次循环下限 |
-| `ctx.size_bits > 0` | 当前候选从进入到现在推进的位数 |
-| `max_len(ctx.size_bits, 3)` | 当前候选最多消耗 24 位，按位比较，避免取整 |
-| `ctx.absent or (value > i)` | 如果候选缺席则跳过右侧，否则比较当前元素与下标 |
-| `ctx.input_absent` | 可选项的编码输入缺失或为 `None` |
-| `ctx.pending == 0` | 子调用已无备选路径 |
+| `@1.i < @1.lo` | 已提交的元素数与本次循环下限 |
+| `bitsizeof(@2.start, pos) > 0` | 当前候选从进入到现在推进的位数 |
+| `max_len(bitsizeof(@2.start, pos), 3)` | 当前候选最多消耗 24 位，按位比较，避免取整 |
+| `absent(@2.value) or (@2.value > @1.i)` | 如果候选缺席则跳过右侧，否则比较当前元素与下标 |
+| `input_absent(@1.input)` | 可选项的编码输入缺失或为 `None` |
+| `@4.pending == 0` | 子调用已无备选路径 |
 
-`ctx` 供构图器使用。声明层可以使用 `this`、`value`、`pos` 和 `i`。循环头的 `ctx.i` 读取前缀长度，循环体内的 `i` 绑定到当前元素之前的前缀。进入分支或发生回溯时，下标随当前路径恢复。Python 从活动记录读取这些值，LLVM 直接读取结果区和游标。
+`@1` 等编号表示当前图中的声明位置。声明层可以使用 `this`、`value`、`pos` 和 `i`。循环体内的 `i` 在构图时绑定到最近一层 Repeat 的下标。内层 Repeat 的次数表达式仍可引用外层下标。进入分支或发生回溯时，两层下标可以独立恢复。
 
 ### 条件放在哪一侧
 
@@ -180,7 +191,7 @@ Edge(resume_child)
 
 ## Repeat 如何拆成通用部件
 
-构图时，`lower` 接收入口块编号并返回成功出口块编号，候选由当前 Site 对应的运行时记录承载。外层只连接这两个端点并使用候选，片段内部的选择点仍在共享栈上。Python 构图函数只需要组合几种片段。
+构图时，`lower` 接收入口块编号并返回成功出口块编号，候选写入当前 Site 对应的变量。外层只连接这两个端点并使用候选，片段内部的选择点仍在共享栈上。Python 构图函数只需要组合几种片段。
 
 | 构造 | 如何连接 |
 |---|---|
@@ -207,12 +218,12 @@ flowchart TD
 循环头的三条出边按以下顺序生成。进入循环前已经检查了 `0 <= lo <= hi`，无上限时省略上限检查。
 
 ```text
-Edge(Take,   ctx.i < ctx.lo, commit=True)
-Edge(Take,   ctx.i < ctx.hi)
+Edge(Take,   @1.i < @1.lo, commit=True)
+Edge(Take,   @1.i < @1.hi)
 Edge(Finish)
 ```
 
-这里的 n 是 `ctx.i`，即当前已接受的项数。无上限解码将第二条边写成 `Edge(Take)`，继续优先于停止。
+这里的 n 是 `@1.i`，即当前已接受的项数。无上限解码将第二条边写成 `Edge(Take)`，继续优先于停止。
 
 | 当前次数 | 可以走的路径 | 为本轮保存停止位置 |
 |---|---|---|
@@ -225,7 +236,7 @@ Edge(Finish)
 | 阶段 | 解码 | 编码 |
 |---|---|---|
 | Init | 在进入位置求声明的上下限 | 求声明上下限，取得有限 Iterable 快照并检查项数，令 `lo = hi = len(snapshot)` |
-| Take | 保存元素起始位 | 另取 `snapshot[n]` 作为输入 |
+| Take | 按需保存元素起始位 | 另取 `snapshot[n]` 作为输入 |
 | Body | 产生一个解码候选 | 写出一个候选并保留当前路径上的值 |
 | Append | 记录候选及新前缀长度 | 记录新前缀长度和后续表达式需要的候选信息 |
 | Finish | 交出列表候选，检查整个 Repeat 的约束 | 检查集合约束和实际写入长度 |
@@ -277,13 +288,13 @@ Tail 的循环先把 `ff` 也读进列表。继续读第四项失败后，恢复
 | Frame 编码 | Body 内第二项的选择点 | 位 16，已有一项，当前输入为 2 | 尝试 UInt16 |
 | Tail 解码 | Head 的停止路径 | 位 16，已有两项 | 交出前两项，尝试尾字段 |
 
-停止路径先入栈，元素内部的选择点后入栈，后者优先恢复。保存的是**下一条边的位置和该处仍然需要的运行时状态**。当前 LLVM 的结果区有效长度、当前记录索引、位游标、子调用栈底和编码输入引用数可以继续使用。循环计数随有效前缀恢复，只保存一个可变计数器会丢失旧值。
+停止路径先入栈，元素内部的选择点后入栈，后者优先恢复。搜索图确定下一条边的位置和尝试顺序。[Python 搜索器](implementation.md#共享回溯栈) 在首次写入时记录旧值。[LLVM 生成器](llvm-search.md#候选值与恢复点) 根据实际的变量读写计算每个恢复入口所需的变量。例如停止内层循环时，要恢复内层计数和仍在使用的外层变量。已退出的内层循环不再需要自己的上下限。
 
 每个子 Struct 保留独立函数。同一子图可被多处调用，每次调用有自己的字段槽和起点。子图交出候选后，若内部还有检查点，父图保存恢复该调用的入口。子图只操作本次调用栈底以上的记录。
 
 ## 构图后的约束优化
 
-[optimizer](../src/structjit/optimizer.py) 在构图完成后运行。LLVM 的 Layout 收集所有可达图，改写结束后再计算缓存指纹。原始图保持不变，Python 参考执行器继续使用原图。每张图都携带编解码共用的 `Graph.constraints`。优化器调用 `Graph.constraints.solve()` 获取范围。每个 Repeat 独立推导次数上下限、入口检查和每个元素完成后的检查。改写时用 `(INIT, 循环编号)` 和 `(LEAVE, 元素编号)` 定位检查，用块编号和操作下标替换操作数。
+[optimizer](../src/structjit/optimizer.py) 在构图完成后运行。LLVM 的 Layout 收集所有可达图，改写结束后再计算缓存指纹。原始图保持不变，Python 参考执行器继续使用原图。每张图都携带编解码共用的 `Graph.constraints`。优化器调用 `Graph.constraints.solve()` 获取范围。每个 Repeat 独立推导次数上下限、入口检查和每个元素完成后的检查。入口检查放在 INIT 后，后缀检查放在 `Graph.ends` 指向的元素提交位置。拆分基本块时同步更新这些位置。
 
 ```python
 from structjit import MANY, Bytes, Struct, UInt8, UInt16, this
@@ -356,12 +367,12 @@ s + (L - i) × a <= N
 | 元素上的 `i` | 当前 Struct 内最近一层普通 Repeat 的元素下标，从 0 开始 |
 | Repeat 上的 `value` | Finish 交出的完整前缀 |
 | `pos` | 求值位置的位游标减去本次 Struct 的起点 |
-| `branchof(this.size)` | Choice 当前选中分支的编号，LLVM 从字段记录的 TAG 读取 |
-| `countof(this.items)` | Repeat 本次完成的元素数量，LLVM 从字段记录的 VALUE 读取 |
+| `branchof(this.size)` | Choice 当前选中分支的编号，从分支变量读取 |
+| `countof(this.items)` | Repeat 本次完成的元素数量，LLVM 从 FINISH 提交的计数读取 |
 | `bitsizeof(this.items)` | 当前候选实际占用的位数，由字段起止位之差算出 |
 | `sizeof(this.items)` | 当前候选实际占用的整字节数，不足整字节时回溯 |
 
-这些 Expr 直接读取当前路径的字段记录，不需要额外的操作和测量槽。字段按顺序连续排列，所以字段的终点等于下一字段的起点。构图时若下一字段已进入，两个长度表达式都绑定其下标，否则使用当前游标。这也适用于两个字段之间的独立 Assert。Padding 和 Align 有自己的字段记录，因此不会计入前一字段的长度。回溯时即使失败路径留下后续字段的旧记录，也不会影响边界选择。
+这些 Expr 直接读取当前路径的变量，不需要额外的操作和测量槽。字段按顺序连续排列，所以字段的终点等于下一字段的起点。构图时若下一字段已进入，两个长度表达式都绑定其下标，否则使用当前游标。这也适用于两个字段之间的独立 Assert。Padding 和 Align 各自占据独立位置，因此不会计入前一字段的长度。回溯时即使失败路径留下后续字段的旧值，也不会影响边界选择。
 
 嵌套引用沿调用结果逐层绑定。例如 `this.header.length` 先定位当前调用的 header 槽，再取子结构内的 length 槽。匿名分支和循环体只需要内部结果槽。编码输入、应用默认值后的候选、候选实际写出的跨度也要分别表示。
 
@@ -394,14 +405,15 @@ s + (L - i) × a <= N
 例如 `'size' / UInt16 << sizeof(this.items)`，其中 items 由不同位宽的元素组成。
 
 ```text
-ADVANCE 16 @size
+SET @0.start ← pos @0
+ADVANCE 16 @0
   → 编码 items 的一个候选
-  → SET value ← assigned(sizeof(this.items)) @size
-  → SET buffer(offset(this.size), 16) ← value @size
+  → SET @0.value ← assigned(sizeof(@1.start, pos)) @0
+  → SET buffer(@0.start, 16) ← @0.value @0
   → 检查 items 的长度约束并继续
 ```
 
-第一条 SET 计算并校验头部字段的候选，第二条 SET 从头部字段记录中取得起始位置。每次都对当前候选重新计算、检查范围与原始输入，覆盖预留区并更新当前路径上的字段值。失败后可以直接回到 items 内部的选择点。新路径在允许读取 size 之前必然重新执行两条 SET，因此无需保存旧字节。若必须提前读取未就绪的 size，构图就拒绝该依赖。见[跨子图恢复、位级覆盖和扩容测试](../tests/test_assign.py)。
+第一条 SET 计算并校验头部字段的候选，第二条 SET 从头部字段的起点变量取位置。每次都对当前候选重新计算、检查范围与原始输入，覆盖预留区并更新当前路径上的字段值。失败后可以直接回到 items 内部的选择点。新路径在允许读取 size 之前必然重新执行两条 SET，因此无需保存旧字节。若必须提前读取未就绪的 size，构图就拒绝该依赖。见[跨子图恢复、位级覆盖和扩容测试](../tests/test_assign.py)。
 
 ### 4. 多级回填
 
@@ -419,18 +431,23 @@ class Header(Struct):
 以“生产者 → 消费者”为方向，先收集每个赋值的直接引用。由 `c.value → b.value → a.value` 即可得到完整的调度顺序，无需在每个 Expr 中保存传递依赖。对每个字段分别记录输入、位宽、起点、值及其写入。顺序布局仅要求当前位置的起点和位宽已知。位宽已知且值尚未就绪时用 ADVANCE 预留，保留原始输入供显式值校验。
 
 ```text
-ADVANCE 8 @a
-ADVANCE 8 @b
-SET value ← input @c
-SET buffer(pos, 8) ← value @c
-ADVANCE 8 @c
-SET value ← assigned(c.value) @b
-SET buffer(offset(this.b), 8) ← value @b
-SET value ← assigned(b.value) @a
-SET buffer(offset(this.a), 8) ← value @a
+SET @0.start ← pos @0
+INPUT a @0
+ADVANCE 8 @0
+SET @1.start ← pos @1
+INPUT b @1
+ADVANCE 8 @1
+INPUT c @2
+SET @2.value ← @2.input @2
+SET buffer(pos, 8) ← @2.value @2
+ADVANCE 8 @2
+SET @1.value ← assigned(@2.value) @1
+SET buffer(@1.start, 8) ← @1.value @1
+SET @0.value ← assigned(@1.value) @0
+SET buffer(@0.start, 8) ← @0.value @0
 ```
 
-上面的 `c.value` 表示当前候选，`b.value` 表示刚刚回填到 b 的记录。当前活动候选仍为 c，所以第二次回填要显式读取 b。每个位置按拓扑顺序执行全部已就绪的赋值与相应检查，再进入下一位置。重试 c 时重新执行受影响的回填。只有显式声明 `<<` 的字段才允许自动计算，普通 `==` 保持检查语义。
+上面的 `@2.value` 表示 c 的当前候选，`@1.value` 表示刚刚回填到 b 的值。当前活动候选仍为 c，所以第二次回填要显式读取 b。每个位置按拓扑顺序执行全部已就绪的赋值与相应检查，再进入下一位置。重试 c 时重新执行受影响的回填。只有显式声明 `<<` 的字段才允许自动计算，普通 `==` 保持检查语义。
 
 若赋值可以直接从输入求出，构图时会使用 `countof` 对应的序列快照或直接 Bytes 的输入长度。混合表达式的其他依赖就绪后，如果某个必经字段的布局需要这个值，也可以按需取输入测量值并保留对实际结果的检查。分支和循环体不触发这种提前发布，因为它们可能根本不会执行。
 
@@ -453,7 +470,7 @@ SET buffer(offset(this.a), 8) ← value @a
 
 调度器使用字段索引和结果类型判断哪些属性就绪。列表发布 COUNT，选择发布 BRANCH。整数预留时的 ADVANCE 与后续回填的 SET 共享同一个 Wire。直接写入的字段在候选完成时发布 VALUE。布局、后续赋值和断言都通过同一属性使用它。分支的回填只影响本分支的候选检查，汇合后的读取才需要等所有分支。调度器不再维护“已提前写入但尚未校验”的字段集合。
 
-具名字段上的 `value` 延迟后改读该字段的记录。直接分支的检查加上 `branchof(this.x) != 分支编号` 作为短路条件，可缺席节点通过 `absent(value)` 跳过未激活的检查。这个判断只读取候选是否缺席，嵌套的 Choice 和字节串也能使用。外层回溯后会在新路径上重新判断。需要保留原游标、元素下标、重复元素或更深分支现场的检查暂时只允许原地执行。
+具名字段上的 `value` 延迟后改读该字段的变量。直接分支的检查加上 `branchof(this.x) != 分支编号` 作为短路条件，可缺席节点通过 `absent(value)` 跳过未激活的检查。这个判断只读取候选是否缺席，嵌套的 Choice 和字节串也能使用。外层回溯后会在新路径上重新判断。需要保留原游标、元素下标、重复元素或更深分支现场的检查暂时只允许原地执行。
 
 ### 6. 构图前的静态推导
 
@@ -502,7 +519,7 @@ Python 完成前序字段绑定和片段连接。生成 LLVM IR 时，后端给�
 | Python 构图阶段决定 | LLVM 后端负责 |
 |---|---|
 | 候选顺序、锁定范围、何处保存备选路径 | 分支指令、检查点读写和恢复跳转 |
-| Repeat 的入口、循环体、停止条件和前缀关系 | 执行输入访问、计数、记录分配和跳转 |
+| Repeat 的入口、循环体、停止条件和前缀关系 | 访问输入、更新计数和解码结果、执行跳转 |
 | 前序字段引用绑定、条件的求值位置 | 数值操作、内存访问、CPython 调用和错误传播 |
 | 子图的调用与恢复关系、选中路径的结果布局 | 原生函数调用、引用生命周期和最终对象构造 |
 

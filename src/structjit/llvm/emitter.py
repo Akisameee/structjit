@@ -55,24 +55,15 @@ ENCODE_API = {
     'PyErr_Clear': (VOID,),
 }
 
-# All indices, including checkpoints, survive reallocations. A record's fields
-# hold offsets of their values. A repeat interleaves prefix counts and items.
+# Search and the output share no pointers into reallocatable storage.
 VECTOR = ir.LiteralStructType([I64.as_pointer(), I64, I64])
-CONTEXT = ir.LiteralStructType([PTR, I64, I64, I64, VECTOR, VECTOR])
-DATA, BITS, POS, CUR, TAPE, STACK = range(6)
-ENCODE_CONTEXT = ir.LiteralStructType([*CONTEXT.elements, VECTOR, PTR, PTR, PTR])
-OUTPUT, REFS, OWNERS, SEQUENCES = range(6, 10)
+CONTEXT = ir.LiteralStructType([PTR, I64, I64, VECTOR, VECTOR])
+DATA, BITS, POS, STACK, RESULTS = range(5)
+# Only the decoder has a result stream. The encoder needs a byte buffer instead.
+OUTPUT = RESULTS
+ENCODE_CONTEXT = ir.LiteralStructType([*CONTEXT.elements, PTR, PTR, PTR])
+REFS, OWNERS, SEQUENCES = range(5, 8)
 BUFFER, USED, CAPACITY = range(3)
-PARENT, START, END, VALUE, TAG = range(5)
-# An encoder never builds a result tree. Reuse the subtree end slot for input.
-INPUT = END
-# A Struct record never holds a Choice tag. Keep its per-call factory memo here.
-FACTORIES = TAG
-HEADER = 5
-# Bounds are captured once on entry. Every item follows its own prefix count.
-LOW, HIGH, COUNT = range(HEADER, HEADER + 3)
-FIRST_ITEM = COUNT + 1
-FRAME = 5  # resume label, bit position, tape length, current cell, child stack floor
 
 
 def _index(n: int | ir.Value) -> ir.Value:
@@ -157,18 +148,18 @@ class Emitter:
     def set(self, index: int, val: ir.Value) -> None:
         self.b.store(val, self.ptr(index))
 
-    def addr(self, cell: ir.Value, offset: int | ir.Value = 0, vector: int = TAPE) -> ir.Value:
+    def addr(self, index: ir.Value, offset: int | ir.Value = 0, vector: int = RESULTS) -> ir.Value:
         base = self.get(vector, BUFFER)
-        return self.b.gep(base, [self.b.add(cell, _index(offset))])
+        return self.b.gep(base, [self.b.add(index, _index(offset))])
 
-    def read(self, cell: ir.Value, offset: int | ir.Value = 0, vector: int = TAPE) -> ir.Value:
-        return self.b.load(self.addr(cell, offset, vector))
+    def read(self, index: ir.Value, offset: int | ir.Value = 0, vector: int = RESULTS) -> ir.Value:
+        return self.b.load(self.addr(index, offset, vector))
 
     def write(
         self,
-        cell: ir.Value,
+        index: ir.Value,
         offset: int | ir.Value,
         val: ir.Value,
-        vector: int = TAPE,
+        vector: int = RESULTS,
     ) -> None:
-        self.b.store(val, self.addr(cell, offset, vector))
+        self.b.store(val, self.addr(index, offset, vector))

@@ -6,8 +6,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from ..analysis import analyze_struct
-from ..analysis.expressions import Attr, Ref
-from ..expr import FIELD_REFS, MISSING, Expr, ExprOp, pos, rewrite, value
+from ..analysis.domain import ResultType
+from ..analysis.expressions import Ref
+from ..expr import FIELD_REFS, MISSING, Attr, Expr, ExprOp, pos, rewrite, value
 from ..nodes import (
     AlignNode,
     Assert,
@@ -26,9 +27,6 @@ from .model import (
     AdvanceOp, InitOp, Op, OpType, ReturnOp, SetOp, SiteOp,
     Block, DefaultType, Edge, Graph, Role, Site, Wire, WireType,
 )
-
-ctx = Expr(ExprOp.CONTEXT)
-input_value = Expr(ExprOp.INPUT)
 
 
 def _condition(expr: int | Expr) -> Expr:
@@ -64,6 +62,16 @@ class _Builder:
         self.ops: list[list[Op]] = []
         self.edges: dict[int, tuple[Edge, ...]] = {}
         self.fields: list[Site] = []
+        self.sites: list[Site] = []
+        # A later size uses both endpoints. A bytes comparison rereads the span.
+        self.start_fields: set[int] = set()
+        for info in self.analysis.expressions.values():
+            for ref in info.refs:
+                if ref.attr is Attr.SIZE:
+                    self.start_fields.update((ref.index, ref.index + 1))
+                elif ref.attr is Attr.VALUE and self.analysis.result_type(ref.index) is ResultType.BYTES:
+                    self.start_fields.add(ref.index)
+        self.ends: list[tuple[int, int]] = []
         self.loop_limits: list[tuple[int, str, Expr | int]] = []
         self.defaults: dict[int, object] = {}
         self.path: list[Site] = []
@@ -86,24 +94,28 @@ class _Builder:
         operands = ', '.join(map(repr, (expr, *extra))) if extra else repr(expr)
         return f'{label} fields[{self.position}] {role} {operands}'
 
-    def resolve(self, expr: object, current: Site | None = None):
-        """Only addresses relative to the actual execution point remain unbound."""
+    def resolve(self, expr: object):
+        """Bind field ordinals and contextual names at the point of execution."""
         def locate(term: Expr) -> Expr | None:
             op, args = term._op, term._args
+            if op == ExprOp.FIELD:
+                return self.fields[args[0]].value
+            if op == ExprOp.VALUE and self.path:
+                return self.path[-1].value
             if op in FIELD_REFS:
-                if op in (ExprOp.SIZEOF, ExprOp.BITSIZEOF):
-                    following = args[0]._args[0] + 1
-                    end = following if following < len(self.fields) else None
-                    return Expr(op, (args[0], end))
-                return term
-            if op == ExprOp.FIELD and current is not None and args[0] == current.index:
-                return Expr(ExprOp.VALUE, (current.id,))
-            if op == ExprOp.VALUE and not args:
-                return Expr(ExprOp.VALUE, (self.path[-1].id if self.path else -1,))
-            if op == ExprOp.INDEX_VAR and not args:
-                for depth, site in enumerate(reversed(self.path)):
+                index = args[0]._args[0]
+                field = self.fields[index]
+                if op == ExprOp.BRANCHOF:
+                    return field.branch
+                if op == ExprOp.COUNTOF:
+                    return Expr(op, (field.value,))
+                end = self.fields[index + 1].start if index + 1 < len(self.fields) else pos
+                return Expr(op, (field.start, end))
+            if op == ExprOp.INDEX_VAR:
+                for site in reversed(self.path):
                     if site.role is Role.ITEM:
-                        return Expr(ExprOp.INDEX_VAR, (depth,))
+                        assert site.parent is not None
+                        return self.sites[site.parent].i
                 raise NameError('i is only available inside a Repeat item')
             return None
 
@@ -141,7 +153,7 @@ class _Builder:
             at = self.lower(at, field.node, Role.FIELD, index)
         self.assignments.finish()
         self.position = len(self.root.fields)
-        at = self.checks(at, self.root._bounds, -1)
+        at = self.checks(at, self.root._bounds)
         self.ops[at].append(ReturnOp())
         blocks = tuple(
             Block(tuple(ops), self.edges.get(i, ()))
@@ -149,6 +161,7 @@ class _Builder:
         )
         plan = Graph(
             self.root.__name__, self.encoding, blocks, tuple(self.fields),
+            tuple(self.sites), tuple(self.ends),
             tuple(cls.__name__ for cls in self.analysis.children),
             self.analysis.parent_fields, self.analysis.arguments, self.analysis.constraints,
             tuple(self.loop_limits),
@@ -160,8 +173,9 @@ class _Builder:
         self.link(at, Edge(after, _condition(expr), origin=origin))
         return after
 
-    def checks(self, at: int, assertions: tuple[Assert, ...], candidate: int = -1) -> int:
-        nullable = candidate >= 0 and self.analysis.shapes[candidate].nullable
+    def checks(self, at: int, assertions: tuple[Assert, ...]) -> int:
+        site = self.path[-1] if self.path else None
+        nullable = site is not None and self.analysis.shapes[site.id].nullable
         for check in assertions:
             expr = check.expr
             origin = self.origin(expr, check.kind)
@@ -177,12 +191,13 @@ class _Builder:
                     and self.assignments.defer_check(info, expr, self.path, origin)
                 ):
                     continue
-                current = self.path[0] if len(self.path) == 1 else None
-                expr = self.resolve(expr, current)
+                expr = self.resolve(expr)
             else:
-                expr = Expr(ExprOp(check.kind), (ctx.size_bits, self.operand(expr)))
-                if nullable:
-                    expr = Expr(ExprOp.OR, (ctx.absent, expr))
+                size = site.bits if site is not None else pos
+                expr = Expr(ExprOp(check.kind), (size, self.operand(expr)))
+                if site is not None and nullable:
+                    absent = Expr(ExprOp.ABSENT, (site.value,))
+                    expr = Expr(ExprOp.OR, (absent, expr))
             at = self.guard(at, expr, origin)
         return at
 
@@ -205,7 +220,12 @@ class _Builder:
             elif node.default is not MISSING:
                 default_type = DefaultType.VALUE
                 self.defaults[site_id] = node.default
-        return Site(site_id, role, index, name, default_type)
+        parent = self.path[-1].id if self.path else None
+        site = Site(site_id, role, index, name, default_type, parent)
+        assert site_id == len(self.sites)
+        self.sites.append(site)
+        self.ends.append((0, 0))
+        return site
 
     def lower(
         self,
@@ -223,7 +243,10 @@ class _Builder:
             self.fields.append(site)
             self.assignments.publish(index, Attr.START)
         self.path.append(site)
-        self.ops[at].append(SiteOp(OpType.ENTER, site))
+        entry = self.ops[at]
+        offset = len(entry)
+        if self.encoding:
+            self.ops[at].append(SiteOp(OpType.INPUT, site))
         expected = None
         origin = self.origin(node.assign, 'assign')
         if isinstance(node, ChoiceNode):
@@ -234,17 +257,28 @@ class _Builder:
             at = self.call(at, site)
         else:
             at, expected = self.primitive(at, site, node, origin)
+        # A deferred write in a branch reserves the enclosing field's position.
+        if (
+            progress
+            or isinstance(node, (RepeatNode, StructNode, StructRefNode))
+            or (isinstance(node, BytesNode) and (node.assertions or node.assign is not MISSING))
+            or (role is Role.FIELD and index in self.start_fields)
+            or any(check.kind != 'match' for check in node.assertions)
+        ):
+            entry.insert(offset, SetOp(site, None, (site.start, pos)))
         if role is Role.FIELD:
-            at = self.emit_actions(at, self.assignments.resolve(site), site)
+            at = self.emit_actions(at, self.assignments.resolve(site))
         if expected is not None:
             at = self.guard(at, self.resolve(value == expected), origin)
-        at = self.checks(at, node.assertions, site.id)
+        at = self.checks(at, node.assertions)
         self.path.pop()
         if progress:
             append = self.block()
-            self.link(at, Edge(append, ctx.size_bits > 0))
+            self.link(at, Edge(append, site.bits > 0))
             at = append
-        self.ops[at].append(SiteOp(OpType.LEAVE, site))
+        if role is Role.ITEM:
+            self.ops[at].append(SiteOp(OpType.APPEND, self.path[-1]))
+        self.ends[site.id] = at, len(self.ops[at])
         return at
 
     def layout(self, at: int, attr: Attr, *expressions: int | Expr | None) -> tuple[int, tuple]:
@@ -257,28 +291,19 @@ class _Builder:
             at = self.emit_actions(at, self.assignments.demand(needed, consumer))
         return at, operands
 
-    def emit_actions(
-        self,
-        at: int,
-        actions: Iterable[Patch | Check],
-        current: Site | None = None,
-    ) -> int:
+    def emit_actions(self, at: int, actions: Iterable[Patch | Check]) -> int:
         for action in actions:
             if isinstance(action, Check):
-                at = self.guard(at, self.resolve(action.expr, current), action.origin)
+                at = self.guard(at, self.resolve(action.expr), action.origin)
                 continue
             target = action.target
-            field = self.analysis.field(target.index)
             if action.branch is not None:
-                selected = Expr(ExprOp.BRANCHOF, (field,)) == action.branch
+                selected = target.branch == action.branch
                 apply, join = self.block(), self.block()
                 self.link(at, Edge(apply, selected, commit=True), Edge(join))
                 at = apply
-            source = self.resolve(action.source, current)
-            self.transfer(
-                at, target, action.wire, (), source, start=Expr(ExprOp.OFFSET, (field,)),
-                origin=action.origin,
-            )
+            source = self.resolve(action.source)
+            self.transfer(at, target, action.wire, (), source, start=target.start, origin=action.origin)
             if action.branch is not None:
                 self.link(at, Edge(join))
                 at = join
@@ -286,7 +311,7 @@ class _Builder:
 
     def primitive(self, at: int, site: Site, node: Node, origin: str | None) -> tuple[int, object]:
         extent: tuple = ()
-        source = input_value if self.encoding else None
+        source = site.input if self.encoding else None
         expected = None if node.assign is MISSING else node.assign
         if isinstance(node, IntegerNode):
             wire = Wire(WireType.INTEGER, node.bits, node.signed, node.endian)
@@ -295,6 +320,8 @@ class _Builder:
                 immediate = self.assignments.prepare(wire, self.path, info, origin)
                 if self.encoding:
                     source, expected = self.resolve(immediate), None
+                    if source is None:
+                        self.start_fields.add(self.path[0].index)
                 else:
                     expected = immediate
         elif isinstance(node, BytesNode):
@@ -310,14 +337,20 @@ class _Builder:
             at, extent = self.layout(at, Attr.SIZE, node.unit)
             origin = self.origin(node.unit, 'unit')
             if type(extent[0]) is int and extent[0] <= 0:
-                # An invalid dynamic unit rejects this alternative, even when folded.
-                return self.guard(at, False), None
+                # End this path without a successor. The unreachable suffix
+                # must not make an undefined candidate live at a checkpoint.
+                return self.block(), None
         elif isinstance(node, EmptyNode):
             wire = Wire(WireType.EMPTY)
         else:
             raise NotImplementedError(f'cannot lower {type(node).__name__}')
         if not self.encoding or source is not None:
             self.transfer(at, site, wire, extent, source, origin=origin)
+        if site.role is not Role.FIELD and (
+            (self.encoding and source is None)
+            or (not self.encoding and wire.type in (WireType.PADDING, WireType.ALIGN) and not wire.checked)
+        ):
+            self.ops[at].append(SetOp(site, None, (site.value, _condition(0))))
         if wire.type is not WireType.EMPTY:
             self.ops[at].append(AdvanceOp(site, wire, extent, origin))
         return at, expected
@@ -334,9 +367,10 @@ class _Builder:
         origin: str | None = None,
     ) -> None:
         """A SET targets this site, while its source can refer to the active candidate."""
-        slot = Expr(ExprOp.VALUE, (site.id,))
+        slot = site.value
         if wire.type is WireType.EMPTY:
-            source = input_value if self.encoding else Expr(ExprOp.LITERAL, (None,))
+            if source is None:
+                source = Expr(ExprOp.LITERAL, (None,))
             self.ops[at].append(SetOp(site, wire, (slot, source), origin))
             return
         span = Expr(ExprOp.BUFFER, (start, wire.width(extent)))
@@ -347,24 +381,29 @@ class _Builder:
             self.ops[at].append(SetOp(site, wire, (slot, span), origin))
 
     def choice(self, at: int, choice: ChoiceNode) -> int:
+        owner = self.path[-1]
         join = self.block()
         edges = []
         for tag, (guard, node) in enumerate(choice.branches):
             start = self.block()
             test = None if guard is None else _condition(self.operand(guard))
             edges.append(Edge(start, test, commit=guard is not None, origin=self.origin(guard, 'when')))
+            self.ops[start].append(SetOp(owner, None, (owner.branch, _condition(tag))))
             end = self.lower(start, node, Role.BRANCH, tag)
+            child = self.analysis.constraints.results[owner.id].parts[tag]
+            copy = owner.value, self.sites[child].value
+            self.ops[end].append(SetOp(owner, None, copy))
             self.link(end, Edge(join))
         if choice.optional and self.encoding:
             present, empty = edges
-            edges = [Edge(empty.target, ctx.input_absent, commit=True), present]
+            edges = [Edge(empty.target, Expr(ExprOp.INPUT_ABSENT, (owner.input,)), commit=True), present]
         self.link(at, *edges)
         return join
 
     def repeat(self, at: int, site: Site, node: RepeatNode) -> int:
         at, bounds = self.layout(at, Attr.COUNT, node.minimum, node.maximum)
         # Only the scheduler knows which lengths are available at INIT.
-        # Bind record endpoints here, before the first item is entered.
+        # Bind the endpoints here, before the first item is attempted.
         for check in node.assertions:
             if check.kind == 'match':
                 continue
@@ -379,10 +418,10 @@ class _Builder:
         self.ops[at].append(InitOp(site, bounds, origin))
         head, body, finish = self.block(), self.block(), self.block()
         self.link(at, Edge(head))
-        more = ctx.i < ctx.hi if self.encoding or node.maximum is not None else None
+        more = site.i < site.var(Attr.HIGH) if self.encoding or node.maximum is not None else None
         self.link(
             head,
-            Edge(body, ctx.i < ctx.lo, commit=True),
+            Edge(body, site.i < site.var(Attr.LOW), commit=True),
             Edge(body, more),
             Edge(finish),
         )
@@ -406,7 +445,7 @@ class _Builder:
         self.link(resume, Edge(dispatch))
         self.link(
             dispatch,
-            Edge(after, ctx.pending == 0, commit=True),
+            Edge(after, site.var(Attr.PENDING) == 0, commit=True),
             Edge(after),
             Edge(resume),
         )

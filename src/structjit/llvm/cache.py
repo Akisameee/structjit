@@ -15,15 +15,15 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 from ..errors import DecodeError, EncodeError
-from ..expr import MISSING, structural_key
+from ..expr import MISSING, Attr, structural_key
 from ..fields import Struct
-from ..ir import AdvanceOp, Graph, OpType, ReturnOp, SetOp, bind_graph
+from ..ir import AdvanceOp, Graph, ReturnOp, SetOp, bind_graph
 from ..ir.lower import BoundGraph
 from ..nodes import StructNode
 from ..optimizer import optimize_plans
 
 # Bump for incompatible code generation or reference recipes.
-ABI = 12
+ABI = 15
 _MAGIC = b'SJC\x01'
 _HEADER = struct.Struct('>4sI')  # Magic and encoder length. Decoder follows to EOF.
 _LENGTHS = struct.Struct('>II')  # Reference table and compressed IR lengths.
@@ -86,6 +86,8 @@ class Layout:
 
     @staticmethod
     def _literal(value: object):
+        if isinstance(value, Attr):
+            return value.value
         if type(value) is bytes:
             return 'bytes', value.hex()
         if value is None or type(value) in (str, int, bool):
@@ -99,7 +101,7 @@ class Layout:
         plan = self.plans[cls]
         children = tuple(self.ids[child] for child in self.bindings[cls].children)
         results = tuple(
-            (result.type.name, result.parts, result.target, shape.scalar)
+            (result.type.name, result.parts, result.target, shape.scalar, shape.nullable)
             for result, shape in zip(plan.results, plan.shapes, strict=True)
         )
         blocks = []
@@ -107,13 +109,9 @@ class Layout:
             ops = []
             for op in block.ops:
                 location = None if isinstance(op, ReturnOp) else op.site.id
-                if op.type is OpType.ENTER:
-                    site = op.site
-                    args = (site.role.name, site.index, site.name, site.default_type.name)
-                else:
-                    args = tuple(map(self._expr, op.inputs))
+                args = tuple(map(self._expr, op.inputs))
                 format_key = None
-                if isinstance(op, (SetOp, AdvanceOp)):
+                if isinstance(op, (SetOp, AdvanceOp)) and op.wire is not None:
                     wire = op.wire
                     format_key = (wire.type.name, wire.bits, wire.signed, wire.endian, wire.checked)
                 ops.append((op.type.name, location, args, format_key, op.origin))
@@ -122,7 +120,11 @@ class Layout:
                 for edge in block.edges
             )
             blocks.append((ops, edges))
-        return plan.name, children, plan.parent_fields, plan.arguments, results, plan.entry, blocks
+        sites = tuple(
+            (site.role.name, site.index, site.name, site.default_type.name, site.parent)
+            for site in plan.sites
+        )
+        return plan.name, children, plan.parent_fields, plan.arguments, results, sites, plan.entry, blocks
 
     def fingerprint(self, platform: tuple) -> str:
         return sha256(_json((ABI, platform, self.encoding, self.signature))).hexdigest()
@@ -205,7 +207,7 @@ def load(path: Path, fingerprint: str, layout: Layout) -> tuple[tuple, bytes, by
 @contextmanager
 def _write_lock(directory: Path) -> Iterator[None]:
     # Serialize only the read/merge/replace step, never LLVM compilation or cache hits.
-    if os.name == 'nt':
+    if sys.platform == 'win32':
         import msvcrt
 
         flags = os.O_CREAT | os.O_RDWR | os.O_TEMPORARY

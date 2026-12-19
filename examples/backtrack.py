@@ -2,6 +2,7 @@
 
 from structjit import Struct, UInt8, UInt16
 from structjit.python import Search
+from structjit.python.search import _Checkpoint, _Context
 
 
 class Child(Struct):
@@ -21,10 +22,15 @@ class Trace(Search):
         result = int.from_bytes(self.data[at // 8:self.at // 8])
         print(f'  read UInt{width} at bit {at} -> {result}')
 
-    def backtrack(self):
-        resume = super().backtrack()
-        print(f'  resume at bit {self.at}')
-        return resume
+    def backtrack(self, ctx: _Context) -> _Checkpoint:
+        assert ctx.changes is not None
+        names = [f'@{site}.{attr}' for site, attr in ctx.changes]
+        point = super().backtrack(ctx)
+        print(
+            f'  resume {ctx.plan.graph.name} B{point.block} edge {point.edge}'
+            f' at bit {self.at}, restored {names}'
+        )
+        return point
 
 
 if __name__ == '__main__':

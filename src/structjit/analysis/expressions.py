@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import Enum, Flag, auto
+from enum import Flag, auto
 
-from ..expr import BOOLEAN_OPS, FIELD_REFS, Expr, ExprOp, rewrite, walk
+from ..expr import BOOLEAN_OPS, FIELD_REFS, Attr, Expr, ExprOp, rewrite, walk
 from ..nodes import (
     AlignNode,
     Assert,
@@ -24,15 +24,6 @@ from ..nodes import (
 )
 
 
-class Attr(Enum):
-    INPUT = 'input'
-    VALUE = 'value'
-    START = 'start'
-    SIZE = 'size'
-    COUNT = 'count'
-    BRANCH = 'branch'
-
-
 @dataclass(frozen=True, slots=True)
 class Ref:
     # The ordinal in Graph.fields, never a branch/item site id.
@@ -41,7 +32,6 @@ class Ref:
 
 
 _PROPERTIES = {
-    ExprOp.OFFSET: Attr.START,
     ExprOp.SIZEOF: Attr.SIZE,
     ExprOp.BITSIZEOF: Attr.SIZE,
     ExprOp.COUNTOF: Attr.COUNT,
@@ -56,10 +46,8 @@ def reference(expr: object) -> Ref | None:
     op, args = expr._op, expr._args
     if op == ExprOp.FIELD:
         return Ref(args[0], Attr.VALUE)
-    if op in _PROPERTIES:
+    if op in _PROPERTIES and args[0]._op == ExprOp.FIELD:
         return Ref(args[0]._args[0], _PROPERTIES[op])
-    if op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.INPUT_HINT):
-        return Ref(args[0], Attr.INPUT)
     return None
 
 
@@ -98,10 +86,7 @@ T = ExprType
 _LITERALS = {
     type(None): T.NONE, bool: T.BOOL, int: T.INT, float: T.FLOAT, bytes: T.BYTES, list: T.LIST,
 }
-_INTEGER_OPS = (
-    *FIELD_REFS, ExprOp.POS, ExprOp.INDEX_VAR, ExprOp.OFFSET, ExprOp.PARENT,
-    ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.BYTE_BITS, ExprOp.ALIGN_BITS,
-)
+_INTEGER_OPS = (*FIELD_REFS, ExprOp.POS, ExprOp.INDEX_VAR, ExprOp.PARENT)
 _ARITHMETIC = (
     ExprOp.ADD, ExprOp.SUB, ExprOp.MUL, ExprOp.FLOOR_DIV, ExprOp.MOD,
     ExprOp.BIT_AND, ExprOp.BIT_OR, ExprOp.XOR, ExprOp.LSHIFT, ExprOp.RSHIFT,
@@ -268,8 +253,6 @@ class ExprScope:
         if op == ExprOp.VALUE:
             return candidate_type(candidate)
         if op in (ExprOp.THIS, ExprOp.FIELD, ExprOp.MEMBER, ExprOp.INDEX):
-            if op == ExprOp.MEMBER and isinstance(args[0], Expr) and args[0]._op == ExprOp.CONTEXT:
-                return T.BOOL if args[1] in ('pending', 'input_absent', 'absent') else T.INT
             types = T(0)
             for node in self._references(expr, candidate):
                 types |= candidate_type(node)

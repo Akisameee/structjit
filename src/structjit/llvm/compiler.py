@@ -9,7 +9,7 @@ from llvmlite import ir
 
 from ..errors import DecodeError, EncodeError
 from ..fields import Struct
-from ..ir import DefaultType, OpType
+from ..ir import DefaultType
 from ..nodes import StructNode
 from .build import BuildEmitter
 from .cache import Layout
@@ -21,11 +21,9 @@ from .emitter import (
     DATA,
     ENCODE_API,
     ENCODE_CONTEXT,
-    HEADER,
     I1,
     I32,
     I64,
-    INPUT,
     NULL,
     OUTPUT,
     OWNERS,
@@ -34,8 +32,7 @@ from .emitter import (
     REFS,
     SEQUENCES,
     STACK,
-    START,
-    TAPE,
+    RESULTS,
     Emitter,
     emit_reserve,
     function,
@@ -69,27 +66,22 @@ class EntryEmitter(Emitter):
             self.set(BITS, b.shl(size, I64(3)))
 
         plan = self.compiler.plans[root]
-        size = HEADER + len(plan.fields)
-        base = b.call(self.compiler.reserve, [self.ptr(TAPE), I64(size)])
-        with b.if_then(b.icmp_signed('<', base, I64(0)), likely=False):
-            b.ret(NULL)
-        self.write(base, START, I64(0))
         if encoding:
             self.set(REFS, self.refs)
-            self.write(base, INPUT, b.ptrtoint(data, I64))
             owners = self.call('PyList_New', I64(0))
             with b.if_then(b.icmp_unsigned('==', owners, NULL), likely=False):
-                self.call('PyMem_Free', b.bitcast(self.get(TAPE, BUFFER), PTR))
                 b.ret(NULL)
             self.set(OWNERS, owners)
             if self.compiler.uses_sequences:
                 sequences = self.call('PyDict_New')
                 with b.if_then(b.icmp_unsigned('==', sequences, NULL), likely=False):
                     self.call('Py_DecRef', owners)
-                    self.call('PyMem_Free', b.bitcast(self.get(TAPE, BUFFER), PTR))
                     b.ret(NULL)
                 self.set(SEQUENCES, sequences)
-        status = b.call(self.compiler.scans[root], [self.ctx, base, I64(0), I1(0)])
+        args = [self.ctx, I64(0), I64(0), I1(0)]
+        if encoding:
+            args.append(data)
+        status = b.call(self.compiler.scans[root], args)
         success, release = self.block('matched'), self.block('release')
         dispatch = b.switch(status, release)
         dispatch.add_case(I32(1), success)
@@ -111,7 +103,9 @@ class EntryEmitter(Emitter):
             address = b.bitcast(self.get(OUTPUT, BUFFER), PTR)
             obj = self.call('PyBytes_FromStringAndSize', address, b.lshr(self.get(POS), I64(3)))
         else:
-            obj = b.call(self.compiler.builders[root], [self.ctx, base, self.refs])
+            cursor = b.alloca(I64)
+            b.store(I64(0), cursor)
+            obj = b.call(self.compiler.builders[root], [self.ctx, cursor, self.refs])
         paths.append((obj, success))
         b.branch(release)
         b.position_at_end(release)
@@ -122,8 +116,7 @@ class EntryEmitter(Emitter):
             if self.compiler.uses_sequences:
                 self.call('Py_DecRef', self.get(SEQUENCES))
             self.call('Py_DecRef', self.get(OWNERS))
-            self.call('PyMem_Free', b.bitcast(self.get(OUTPUT, BUFFER), PTR))
-        for vector in (STACK, TAPE):
+        for vector in (STACK, RESULTS):
             self.call('PyMem_Free', b.bitcast(self.get(vector, BUFFER), PTR))
         b.ret(result)
 
@@ -145,9 +138,8 @@ class Compiler:
             shape
             for shape, plan in self.plans.items()
             if encoding and any(
-                op.type is OpType.ENTER and op.site.default_type is DefaultType.FACTORY
-                for block in plan.blocks
-                for op in block.ops
+                site.default_type is DefaultType.FACTORY
+                for site in plan.sites
             )
         }
         if encoding and not self.factories:
@@ -172,12 +164,14 @@ class Compiler:
     def declare(self, cls: StructNode) -> None:
         name = f'{len(self.scans)}_{self.plans[cls].name}'
         ctx = self.context.as_pointer()
-        parameters = (I64,) * len(self.plans[cls].parent_fields)
+        parameters = (I64, I1) * len(self.plans[cls].parent_fields)
+        if self.encoding:
+            parameters = (PTR, *parameters)
         scan = function(self.module, 'scan_' + name, I32, ctx, I64, I64, I1, *parameters)
         scan.attributes.add('noinline')
         self.scans[cls] = scan
         if not self.encoding:
-            self.builders[cls] = function(self.module, 'build_' + name, PTR, ctx, I64, PTR)
+            self.builders[cls] = function(self.module, 'build_' + name, PTR, ctx, I64.as_pointer(), PTR)
 
 
 class _CompiledCodec[S: Struct]:

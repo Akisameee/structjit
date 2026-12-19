@@ -6,12 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from ..expr import COMPARISONS, Expr, ExprOp
+from ..expr import COMPARISONS, Attr, Expr, ExprOp
 from .domain import (
     LIMIT, Conflict, Interval, Measure, MeasureKey, Measurements, Result, ResultType, Shape,
     Solver, Variable, constant, number,
 )
-from .expressions import Attr, Ref, reference
+from .expressions import reference
 
 type RepeatBounds = tuple[int | Expr, int | Expr | None]
 type Extent = tuple[int | Expr] | RepeatBounds
@@ -124,19 +124,16 @@ class _Relations:
             if domain is not None:
                 self.values[site] = Variable(domain)
             if shape.unsigned is not None:
-                self.domains['value', site] = Measure(shape.unsigned)
+                self.domains[site, Attr.VALUE] = Measure(shape.unsigned)
             if site in self.indices:
-                index = self.indices[site]
-                if domain is not None:
-                    self.domains[Ref(index, Attr.VALUE)] = self.domains['value', site]
-                self.domains[Ref(index, Attr.SIZE)] = Measure(
+                self.domains[site, Attr.SIZE] = Measure(
                     Interval(0, min(LIMIT - 1, shape.width.hi)), aligned=shape.aligned,
                 )
                 if shape.count is not None:
                     self.counts[site] = Variable(shape.count)
-                    self.domains[Ref(index, Attr.COUNT)] = Measure(Interval(0, LIMIT - 1))
+                    self.domains[site, Attr.COUNT] = Measure(Interval(0, LIMIT - 1))
                 elif result.type is ResultType.CHOICE:
-                    self.domains[Ref(index, Attr.BRANCH)] = Measure(Interval(0, len(result.parts) - 1))
+                    self.domains[site, Attr.BRANCH] = Measure(Interval(0, len(result.parts) - 1))
             elif not shape.nullable and (site in layout.checks or site in layout.assignments):
                 # Solve an optional branch or item in isolation. No outer
                 # variable is reachable and a conflict cannot reject its siblings.
@@ -202,7 +199,7 @@ class _Relations:
     def record_constant(self, site: int, source: object) -> None:
         # Only a direct check on this field dominates subsequent layouts.
         if type(source) is int and 0 <= source < LIMIT:
-            self.constants[Ref(self.indices[site], Attr.VALUE)] = number(source)
+            self.constants[site, Attr.VALUE] = number(source)
 
     def assignment(self, site: int, source: int | Expr) -> None:
         self.record_constant(site, source)

@@ -20,13 +20,13 @@ class LoweringTests(TestCase):
         for encoding in (False, True):
             plan = graph(Packet, encoding=encoding)
             ops = {op.type: op for block in plan.blocks for op in block.ops}
-            self.assertEqual(set(ops), set(OpType))
+            self.assertEqual(set(ops), set(OpType) if encoding else set(OpType) - {OpType.INPUT})
             self.assertIsInstance(ops[OpType.RETURN], ReturnOp)
             self.assertFalse(hasattr(ops[OpType.RETURN], 'site'))
             self.assertIsInstance(ops[OpType.SET], SetOp)
             self.assertIsInstance(ops[OpType.ADVANCE], AdvanceOp)
             self.assertIsInstance(ops[OpType.INIT], InitOp)
-            for kind in (OpType.ENTER, OpType.LEAVE, OpType.FINISH, OpType.CALL, OpType.RESUME):
+            for kind in (OpType.APPEND, OpType.FINISH, OpType.CALL, OpType.RESUME):
                 self.assertIsInstance(ops[kind], SiteOp)
                 self.assertFalse(hasattr(ops[kind], 'wire'))
             with self.assertRaises(TypeError):
@@ -41,7 +41,9 @@ class LoweringTests(TestCase):
             op
             for block in plan.blocks
             for op in block.ops
-            if isinstance(op, (AdvanceOp, SetOp)) and op.site is plan.fields[0]
+            if isinstance(op, (AdvanceOp, SetOp))
+            and op.wire is not None
+            and op.site is plan.fields[0]
         ]
         self.assertEqual([op.type for op in ops], [OpType.ADVANCE, OpType.SET, OpType.SET])
         self.assertIs(ops[0].wire, ops[1].wire)
@@ -57,13 +59,10 @@ class LoweringTests(TestCase):
         for encoding in (False, True):
             plan = graph(Packet, encoding=encoding)
             self.assertEqual(tuple(site.id for site in plan.fields), plan.constraints.field_sites)
-            entered = [
-                op.site.id
-                for block in plan.blocks
-                for op in block.ops
-                if op.type is OpType.ENTER
-            ]
-            self.assertCountEqual(entered, range(len(plan.results)))
+            self.assertEqual([site.id for site in plan.sites], list(range(len(plan.results))))
+            for site in plan.sites:
+                for child in plan.results[site.id].parts:
+                    self.assertEqual(plan.sites[child].parent, site.id)
             for field in plan.fields:
                 item, = plan.results[field.id].parts
                 self.assertEqual(len(plan.results[item].parts), 2)
@@ -77,7 +76,7 @@ class LoweringTests(TestCase):
             self.assertEqual(len(plan.fields), 1)
             self.assertEqual(len(plan.results), 1)
             self.assertEqual(sum(len(b.edges) for b in plan.blocks), 3)
-            self.assertEqual(sum(len(b.ops) for b in plan.blocks), 6 if encoding else 5)
+            self.assertEqual(sum(len(b.ops) for b in plan.blocks), 5 if encoding else 3)
 
     def test_assert_does_not_displace_the_next_field_or_child_default(self):
         class Frame(Struct):

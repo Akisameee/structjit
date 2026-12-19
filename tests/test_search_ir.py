@@ -26,20 +26,22 @@ class SearchIRTests(TestCase):
         kinds = [op.type for op in ops]
         self.assertEqual(kinds.count(OpType.CALL), 1)
         self.assertEqual(kinds.count(OpType.RESUME), 1)
-        self.assertEqual(kinds.count(OpType.SET), 1)
+        self.assertEqual(kinds.count(OpType.APPEND), 1)
+        append = next(op for op in ops if op.type is OpType.APPEND)
+        self.assertIs(append.site, plan.fields[1])
         self.assertEqual(plan.children, ('Child',))
         head = next(
             block
             for block in plan.blocks
-            if block.edges and repr(block.edges[0].guard) == '(ctx.i < ctx.lo)'
+            if block.edges and repr(block.edges[0].guard) == '(@1.i < @1.lo)'
         )
         self.assertTrue(head.edges[0].commit)
         self.assertFalse(head.edges[1].commit)
         self.assertEqual(head.edges[0].target, head.edges[1].target)
         self.assertEqual(len(head.edges), 3)
         init = next(op for op in ops if op.type is OpType.INIT)
-        self.assertEqual(init.inputs[0]._op, 'field')
-        self.assertEqual(init.inputs[0]._args, (0, 'count'))
+        self.assertEqual(init.inputs[0]._op, 'var')
+        self.assertEqual(init.inputs[0]._args, (0, 'value'))
 
     def test_position_bound_evaluated_at_entry_and_again_on_reentry(self):
         class Row(Struct):
@@ -95,7 +97,7 @@ class SearchIRTests(TestCase):
 
         text = str(graph(Packet, encoding=True))
         self.assertIn('encode Packet', text)
-        self.assertIn('this.tag', text)
+        self.assertIn('if @0.value commit', text)
         self.assertIn('commit', text)
         self.assertIn('CALL Child', text)
         self.assertIn('RESUME Child', text)
@@ -146,10 +148,13 @@ class SearchIRTests(TestCase):
             for guard in guards:
                 self.assertIsInstance(guard, Expr)
             text = str(plan)
-            for ref in ('ctx.i < ctx.lo', 'ctx.i < ctx.hi', 'ctx.size_bits', 'ctx.pending'):
-                self.assertIn(ref, text)
+            loop = plan.fields[3].id
+            self.assertIn(f'@{loop}.i < @{loop}.lo', text)
+            self.assertIn(f'@{loop}.i < @{loop}.hi', text)
+            self.assertIn(f'bitsizeof(@{loop}.start, pos)', text)
+            self.assertIn(f'@{plan.results[loop].parts[0]}.pending', text)
             if encoding:
-                self.assertIn('ctx.input_absent', text)
+                self.assertIn(f'input_absent(@{plan.fields[2].id}.input)', text)
 
     def test_item_index_nested_choice_and_retry(self):
         from structjit import i, value
@@ -223,7 +228,12 @@ class SearchIRTests(TestCase):
             min_len = max_len = value.length
             fields = ['length' / UInt8]
 
-        self.assertEqual(bytes(Frame.decode(b'\x01')), b'\x01')
+        raw = b'\x01'
+        self.assertEqual(bytes(Frame.decode(raw)), raw)
+        with TemporaryDirectory() as cache:
+            decode = compile_decoder(Frame, directory=cache).decode
+            encode = compile_encoder(Frame, directory=cache).encode
+            self.assertEqual(encode(decode(raw)), raw)
 
     def test_index_survives_branch_retries_and_partial_bit_limits(self):
         from structjit import UInt, i

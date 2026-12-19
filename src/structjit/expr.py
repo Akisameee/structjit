@@ -13,6 +13,28 @@ if TYPE_CHECKING:
     from .python.search import _Context
 
 
+class Attr(StrEnum):
+    INPUT = 'input'
+    VALUE = 'value'
+    START = 'start'
+    SIZE = 'size'
+    COUNT = 'count'
+    BRANCH = 'branch'
+    INDEX = 'i'
+    LOW = 'lo'
+    HIGH = 'hi'
+    PRESENT = 'present'
+    CHILD = 'child'
+    PENDING = 'pending'
+    FACTORIES = 'factories'
+    RESULT = 'result'
+    FIRST = 'first'
+    FIRST_PRESENT = 'first_present'
+
+
+type Slot = tuple[int, Attr]
+
+
 class ExprOp(StrEnum):
     THIS = 'this'
     PARENT = 'parent'
@@ -23,15 +45,14 @@ class ExprOp(StrEnum):
     POS = 'pos'
     INDEX_VAR = 'i'
     LITERAL = 'literal'
-    CONTEXT = 'ctx'
-    INPUT = 'input'
+    VAR = 'var'
+    INPUT_ABSENT = 'input_absent'
     INPUT_COUNT = 'input_count'
     INPUT_SIZE = 'input_size'
     INPUT_HINT = 'input_hint'
     ASSIGNED = 'assigned'
     ABSENT = 'absent'
     BUFFER = 'buffer'
-    OFFSET = 'offset'
     BYTE_BITS = 'byte_bits'
     ALIGN_BITS = 'align_bits'
     MIN_LEN = 'min_len'
@@ -130,20 +151,21 @@ class Expr:
     __gt__, __ge__ = _binary(ExprOp.GT), _binary(ExprOp.GE)
 
     def __repr__(self):
-        if not self._args or self._op in (ExprOp.INDEX_VAR, ExprOp.VALUE):
+        if not self._args:
             return self._op
         a = self._args[0]
+        if self._op == ExprOp.VAR:
+            return f'@{a}.{self._args[1]}'
         if self._op == ExprOp.LITERAL:
             return repr(a)
-        if self._op in (ExprOp.MIN_LEN, ExprOp.MAX_LEN, ExprOp.BUFFER):
-            return f'{self._op}({a!r}, {self._args[1]!r})'
         if self._op in (
-            *FIELD_REFS, ExprOp.OFFSET, ExprOp.ASSIGNED,
+            *FIELD_REFS, ExprOp.INPUT_ABSENT, ExprOp.INPUT_HINT, ExprOp.ASSIGNED,
             ExprOp.ALIGN_BITS, ExprOp.BYTE_BITS, ExprOp.ABSENT,
+            ExprOp.MIN_LEN, ExprOp.MAX_LEN, ExprOp.BUFFER,
         ):
-            return f'{self._op}({a!r})'
-        if self._op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT, ExprOp.INPUT_HINT):
-            return f'{self._op}(this.{self._args[1]})'
+            return f"{self._op}({', '.join(map(repr, self._args))})"
+        if self._op in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT):
+            return f'{self._op}(@{a})'
         if self._op == ExprOp.FIELD:
             return f'this.{self._args[1]}'
         if self._op == ExprOp.PARENT:
@@ -155,6 +177,10 @@ class Expr:
         if len(self._args) == 1:
             return ('-' if self._op == ExprOp.NEG else '~') + repr(a)
         return f'({a!r} {self._op} {self._args[1]!r})'
+
+
+def is_var(expr: object, attr: Attr) -> bool:
+    return isinstance(expr, Expr) and expr._op == ExprOp.VAR and expr._args[1] is attr
 
 
 def walk(expr: object, *, stop: Callable[[Expr], bool] | None = None) -> Iterator[Expr]:
@@ -282,28 +308,24 @@ def evaluate(expr: object, context: _Context):
     op, args = expr._op, expr._args
     if op == ExprOp.LITERAL:
         return args[0]
-    if op in FIELD_REFS:
-        index = args[0]._args[0]
-        if op in (ExprOp.SIZEOF, ExprOp.BITSIZEOF):
-            return context.field_size(index, args[1], bits=op == ExprOp.BITSIZEOF)
-        record = context.base.records[index]
-        return record.branch if op == ExprOp.BRANCHOF else len(record.value)
-    if op == ExprOp.FIELD:
-        return context.fields[args[1]]
+    if op == ExprOp.VAR:
+        return context.values[args]
+    if op == ExprOp.VALUE:
+        return context.result_object()
+    if op in (ExprOp.SIZEOF, ExprOp.BITSIZEOF):
+        width = evaluate(args[1], context) - evaluate(args[0], context)
+        return width if op == ExprOp.BITSIZEOF else context.whole_bytes(width)
+    if op == ExprOp.COUNTOF:
+        return len(evaluate(args[0], context))
     if op == ExprOp.PARENT:
-        return context.base.arguments[args[0]]
+        return context.arguments[args[0]]
     if op == ExprOp.ABSENT:
         return evaluate(args[0], context) is None
-    if op == ExprOp.CONTEXT:
-        return context
-    if op == ExprOp.VALUE:
-        return context.value
-    if op == ExprOp.INDEX_VAR:
-        return context.index(args[0])
     if op == ExprOp.POS:
         return context.bits
-    if op == ExprOp.OFFSET:
-        return context.base.records[args[0]._args[0]].start - context.base.start
+    if op == ExprOp.INPUT_ABSENT:
+        source = evaluate(args[0], context)
+        return source is MISSING or source is None
 
     left = evaluate(args[0], context)
     if op == ExprOp.MEMBER:

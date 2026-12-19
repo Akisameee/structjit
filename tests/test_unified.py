@@ -3,9 +3,9 @@
 from unittest import TestCase
 
 from structjit import MANY, Assert, Bytes, Struct, UInt, UInt8, UInt16, sizeof, this
-from structjit.analysis.expressions import Attr, Ref
+from structjit.analysis.expressions import Ref
 from structjit.analysis.domain import Interval, Measure, measure, number
-from structjit.expr import Expr, ExprOp
+from structjit.expr import Attr, Expr, ExprOp
 from structjit.ir import graph
 from structjit.optimizer import analyze, optimize
 
@@ -39,15 +39,15 @@ class UnifiedTests(TestCase):
 
     def test_only_checks_already_passed_can_supply_constants(self):
         class Early(Struct):
-            fields = ['n' / UInt8 == 3, 'data' / Bytes(this.n)]
+            fields = ['tag' / (UInt8 | UInt16), 'n' / UInt8 == 3, 'data' / Bytes(this.n)]
 
         class Late(Struct):
-            fields = ['n' / UInt8, 'data' / Bytes(this.n), Assert(this.n == 3)]
+            fields = ['tag' / (UInt8 | UInt16), 'n' / UInt8, 'data' / Bytes(this.n), Assert(this.n == 3)]
 
         for encoding in (False, True):
-            for cls, expected in ((Early, 'Bytes(3)'), (Late, 'Bytes(this.n)')):
+            for cls, expected in ((Early, 'Bytes(3)'), (Late, 'Bytes(@3.value)')):
                 plan = graph(cls, encoding=encoding)
-                self.assertEqual(analyze(plan).fields[0].value, Interval(3, 3))
+                self.assertEqual(analyze(plan).fields[1].value, Interval(3, 3))
                 self.assertIn(expected, str(optimize(plan)))
 
     def test_shared_assignment_and_enclosing_length(self):
@@ -135,19 +135,20 @@ class UnifiedTests(TestCase):
 
         for encoding in (False, True):
             plan = optimize(graph(Frame, encoding=encoding))
-            self.assertIn('48 + (ctx.i * 8)', str(plan))
+            self.assertIn('48 + (@1.i * 8)', str(plan))
             if encoding:
-                self.assertIn('input_hint(this.n)', str(plan))
+                self.assertIn('input_hint(@0.input)', str(plan))
 
     def test_multiple_assignments_use_one_length_hint(self):
         class Frame(Struct):
             fields = [
+                'tag' / (UInt8 | UInt16),
                 'n' / UInt8 << sizeof(this.items),
                 'm' / UInt8 << (sizeof(this.items) + 1),
                 'items' / (UInt8 | UInt16) * 4,
             ]
 
-        self.assertIn('input_hint(this.n)', str(optimize(graph(Frame, encoding=True))))
+        self.assertIn('input_hint(@3.input)', str(optimize(graph(Frame, encoding=True))))
 
     def test_sizeof_establishes_alignment_only_on_success(self):
         class Frame(Struct):
@@ -169,7 +170,7 @@ class UnifiedTests(TestCase):
                 'data' / (UInt16 * MANY)[sizeof(this.payload)],
             ]
 
-        self.assertIn('sizeof(this.payload) // 2', str(optimize(graph(Frame))))
+        self.assertIn('sizeof(@1.start, @2.start) // 2', str(optimize(graph(Frame))))
 
     def test_conditional_constraints_do_not_escape(self):
         class Packet(Struct):

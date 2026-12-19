@@ -9,7 +9,7 @@ from timeit import Timer
 
 from llvm_passes import Batch, Words
 
-from structjit import Bytes, Struct, UInt, UInt8, UInt16, this
+from structjit import Assert, Bytes, Struct, UInt, UInt8, UInt16, sizeof, this
 from structjit.llvm import cache, compile_decoder, compile_encoder
 
 
@@ -46,8 +46,46 @@ class Patch(Struct):
     ]
 
 
+class Leaf(Struct):
+    fields = ['key' / UInt8, 'data' / UInt16]
+
+
+class Row(Struct):
+    fields = ['cells' / Leaf * 4]
+
+
+class Nested(Struct):
+    fields = ['rows' / Row * 8]
+
+
+class Alternative(Struct):
+    fields = ['data' / (UInt8 | UInt16)]
+
+
+class Retry(Struct):
+    # Both directions must retry shorter encodings through child RESUME.
+    fields = [
+        'tag' / UInt8,
+        'rows' / (Alternative * 4) * 2,
+        'end' / UInt8 << 255,
+        Assert(sizeof(this.rows) == this.tag),
+    ]
+
+
+class Choices(Struct):
+    # Exercise snapshots of loop variables and branch scratch in one Struct.
+    fields = [
+        'tag' / UInt8,
+        'rows' / ((UInt8 | UInt16) * 4) * 2,
+        'end' / UInt8 << 255,
+        Assert(sizeof(this.rows) == this.tag),
+    ]
+
+
 def workloads():
     header = bytes.fromhex('a5 3c 12 34')
+    # The size check forces every element to retry the wider alternative.
+    retry = b'\x10' + b'\0\x02' * 8 + b'\xff'
     patch = Patch(head=5, body=bytes(32), tail=0x1234)
     for cls, raw in [
         (Header, header),
@@ -59,6 +97,9 @@ def workloads():
         (Mixed, bytes.fromhex('ff ff ff ff ff')),
         (Batch, bytes([16]) + b'\xa3\x04test' * 16),
         (Patch, bytes(patch)),
+        (Nested, bytes(range(96))),
+        (Retry, retry),
+        (Choices, retry),
     ]:
         obj = cls.decode(raw)
         yield cls, 'decode', raw, obj

@@ -15,9 +15,10 @@ from structjit import (
     sizeof,
     this,
 )
-from structjit.ir import OpType, graph
+from structjit.ir import AdvanceOp, InitOp, OpType, SetOp, SiteOp, graph
 from structjit.llvm import compile_decoder, compile_encoder
 from structjit.python import Search
+from structjit.python.search import _Context
 
 
 class AdvanceTests(TestCase):
@@ -33,11 +34,14 @@ class AdvanceTests(TestCase):
         steps = []
 
         class Traced(Search):
-            def execute(self, op, cell, base, plan):
+            def execute(
+                self,
+                op: SiteOp | SetOp | AdvanceOp | InitOp,
+                ctx: _Context,
+            ) -> None:
                 start = self.at
-                result = super().execute(op, cell, base, plan)
-                steps.append((op.type, op.site.name, self.at - start))
-                return result
+                super().execute(op, ctx)
+                steps.append((op, self.at - start))
 
         raw = bytes([19, 4, 5, 255])
         for search in (Traced(), Traced(raw)):
@@ -47,10 +51,15 @@ class AdvanceTests(TestCase):
             self.assertEqual(end, 32)
             self.assertEqual(result.size, 2)
             self.assertEqual(bytes(search.data), raw)
-            self.assertTrue(all(op is OpType.ADVANCE for op, _, delta in steps if delta))
-            self.assertEqual(steps.count((OpType.ADVANCE, 'size', 5)), 1)
+            self.assertTrue(all(op.type is OpType.ADVANCE for op, delta in steps if delta))
+            size_steps = [
+                (op.type, delta)
+                for op, delta in steps
+                if op.site.name == 'size' and (not isinstance(op, SetOp) or op.wire is not None)
+            ]
+            self.assertEqual(size_steps.count((OpType.ADVANCE, 5)), 1)
             if search.encoding:
-                self.assertEqual(steps.count((OpType.SET, 'size', 0)), 2)
+                self.assertEqual(size_steps.count((OpType.SET, 0)), 2)
 
     def test_dynamic_width_is_bound_once_before_advancing(self):
         class Packet(Struct):
@@ -74,7 +83,11 @@ class AdvanceTests(TestCase):
                 if op.inputs
             ))
             if not encoding:
-                self.assertEqual(sum(op.type is OpType.SET for op in ops), 4)
+                transfers = sum(
+                    isinstance(op, SetOp) and op.wire is not None
+                    for op in ops
+                )
+                self.assertEqual(transfers, 4)
         self.assertEqual(bytes(obj), raw)
         self.assertEqual(vars(Packet.decode(raw)), vars(obj))
         with TemporaryDirectory() as tmp:

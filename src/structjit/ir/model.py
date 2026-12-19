@@ -6,13 +6,13 @@ from typing import ClassVar, Literal, get_args
 
 from ..analysis.constraints import Constraints, RepeatBounds
 from ..analysis.domain import Result, Shape
-from ..expr import Expr, ExprOp
+from ..expr import Attr, Expr, ExprOp, pos
 from ..nodes import Endian
 
 
 class OpType(Enum):
-    ENTER = auto()
-    LEAVE = auto()
+    INPUT = auto()
+    APPEND = auto()
     ADVANCE = auto()
     SET = auto()
     INIT = auto()
@@ -78,9 +78,38 @@ class Site:
     index: int
     name: str | None = None
     default_type: DefaultType = DefaultType.NONE
+    parent: int | None = None
+
+    def var(self, attr: Attr) -> Expr:
+        """Each use of a declaration has its own namespace within the Struct."""
+        return Expr(ExprOp.VAR, (self.id, attr))
+
+    @property
+    def value(self) -> Expr:
+        return self.var(Attr.VALUE)
+
+    @property
+    def input(self) -> Expr:
+        return self.var(Attr.INPUT)
+
+    @property
+    def start(self) -> Expr:
+        return self.var(Attr.START)
+
+    @property
+    def bits(self) -> Expr:
+        return Expr(ExprOp.BITSIZEOF, (self.start, pos))
+
+    @property
+    def i(self) -> Expr:
+        return self.var(Attr.INDEX)
+
+    @property
+    def branch(self) -> Expr:
+        return self.var(Attr.BRANCH)
 
 
-SiteOpType = Literal[OpType.ENTER, OpType.LEAVE, OpType.FINISH, OpType.CALL, OpType.RESUME]
+SiteOpType = Literal[OpType.INPUT, OpType.APPEND, OpType.FINISH, OpType.CALL, OpType.RESUME]
 _SITE_TYPES = get_args(SiteOpType)
 
 
@@ -100,14 +129,18 @@ class SiteOp:
 class SetOp:
     type: ClassVar[Literal[OpType.SET]] = OpType.SET
     site: Site
-    wire: Wire
+    wire: Wire | None
     inputs: tuple[Expr, Expr]
     origin: str | None = None
 
     def __post_init__(self) -> None:
         target, source = self.inputs
-        if not isinstance(target, Expr) or target._op not in (ExprOp.VALUE, ExprOp.BUFFER):
-            raise TypeError('SET requires a writable value or buffer')
+        if not isinstance(target, Expr) or target._op not in (ExprOp.VAR, ExprOp.BUFFER):
+            raise TypeError('SET requires a writable variable or buffer')
+        if target._op == ExprOp.VAR:
+            site, attr = target._args
+            if site != self.site.id or attr is Attr.INPUT:
+                raise TypeError('SET requires a writable variable of its site')
         if not isinstance(source, Expr):
             raise TypeError('SET source must be an expression')
 
@@ -159,6 +192,9 @@ class Graph:
     encoding: bool
     blocks: tuple[Block, ...]
     fields: tuple[Site, ...]
+    sites: tuple[Site, ...]
+    # Boundaries in the original graph for placing guards after a field or item.
+    ends: tuple[tuple[int, int], ...]
     children: tuple[str, ...]
     parent_fields: tuple[str, ...]
     # For each child, the local field indices to pass in its parent_fields order.
@@ -192,14 +228,14 @@ class Graph:
                     continue
                 site = op.site
                 if op.type in (OpType.CALL, OpType.RESUME):
-                    target = self.child_index(site)
-                    label += ' ' + self.children[target]
-                    if args := self.arguments[target]:
+                    child = self.child_index(site)
+                    label += ' ' + self.children[child]
+                    if args := self.arguments[child]:
                         label += '(' + ', '.join(f'this.{self.fields[j].name}' for j in args) + ')'
                 elif isinstance(op, SetOp):
                     target, source = op.inputs
                     label += f' {target!r} ← {source!r}'
-                    if op.wire.signed or op.wire.endian != 'big':
+                    if op.wire and (op.wire.signed or op.wire.endian != 'big'):
                         label += f' [{op.wire.describe(())}]'
                 elif isinstance(op, AdvanceOp):
                     if op.wire.type is WireType.INTEGER:
@@ -208,7 +244,7 @@ class Graph:
                         label += ' ' + op.wire.describe(op.inputs)
                 elif isinstance(op, InitOp):
                     label += f' Repeat{op.inputs!r}'
-                elif op.type is OpType.ENTER:
+                elif op.type is OpType.INPUT:
                     if site.role is Role.FIELD:
                         label += ' ' + (site.name or '_')
                     elif site.role is Role.BRANCH:

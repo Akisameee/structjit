@@ -32,7 +32,7 @@ class StaticTests(CodecTestCase):
             ]
 
         plan = str(graph(Chain, encoding=True))
-        self.assertNotIn('offset(', plan)
+        self.assertNotIn('SET buffer(@', plan)
         self.assertNotIn('sizeof(', plan)
         self.assertIn('sizeof', Chain.tree())
         raw = bytes.fromhex('0011 0010 0008 0001 0002 0003 0004')
@@ -54,7 +54,7 @@ class StaticTests(CodecTestCase):
             ]
 
         plan = str(graph(Packet, encoding=True))
-        self.assertLess(plan.index('offset(this.n)'), plan.index('INIT'))
+        self.assertLess(plan.index('buffer(@0.start,'), plan.index('INIT'))
         self.assertNotIn('sizeof(', plan)
         for encode, decode in self.codecs(Packet):
             raw = bytes.fromhex('0004 02 0001 0002')
@@ -74,8 +74,8 @@ class StaticTests(CodecTestCase):
             ]
 
         plan = str(graph(Frame, encoding=True))
-        self.assertLess(plan.index('offset(this.n)'), plan.index('offset(this.m)'))
-        self.assertLess(plan.index('offset(this.m)'), plan.index('ENTER body'))
+        self.assertLess(plan.index('buffer(@0.start,'), plan.index('buffer(@1.start,'))
+        self.assertLess(plan.index('buffer(@1.start,'), plan.index('INPUT body'))
         self.assertNotIn('input_matches', plan)
         self.assertIn('assigned(', plan)
         raw = bytes.fromhex('0004 0005 02 6162636465 0001 0002')
@@ -138,7 +138,7 @@ class StaticTests(CodecTestCase):
                 'words' / UInt16 * this.count,
             ]
 
-        self.assertNotIn('offset(', str(graph(Packet, encoding=True)))
+        self.assertNotIn('SET buffer(@', str(graph(Packet, encoding=True)))
         raw = bytes.fromhex('0008 04 03 0001 0002 0003 0004')
         for encode, decode in self.codecs(Packet):
             self.assertEqual(encode(Packet(words=[1, 2, 3, 4])), raw)
@@ -151,7 +151,7 @@ class StaticTests(CodecTestCase):
             fields.append(f'x{index}' / Bytes(size + size))
         frame = type('Frame', (Struct,), {'fields': fields})
         plan = str(graph(frame))
-        self.assertIn('sizeof(this.x9)', plan)
+        self.assertIn('sizeof(@11.start, pos)', plan)
         self.assertEqual(frame.decode(bytes(5)).n, 0)
 
     def test_fixed_count_is_checked_before_taking_the_snapshot(self):
@@ -210,7 +210,7 @@ class StaticTests(CodecTestCase):
         class Parent(Struct):
             fields = ['n' / UInt8 << sizeof(this.child), 'x' / UInt8, 'child' / Child]
 
-        self.assertNotIn('offset(', str(graph(Parent, encoding=True)))
+        self.assertNotIn('SET buffer(@', str(graph(Parent, encoding=True)))
         for encode, decode in self.codecs(Parent):
             raw = bytes.fromhex('03 05 02 61 62')
             self.assertEqual(encode(Parent(x=5, child=Child(payload=b'ab'))), raw)
@@ -278,8 +278,8 @@ class StaticTests(CodecTestCase):
                 'items' / ((UInt8 | UInt16) * 2),
             ]
 
-        self.assertNotIn('offset(', str(graph(Fixed, encoding=True)))
-        self.assertIn('offset(', str(graph(Mixed, encoding=True)))
+        self.assertNotIn('SET buffer(@', str(graph(Fixed, encoding=True)))
+        self.assertIn('SET buffer(@', str(graph(Mixed, encoding=True)))
         for encode, decode in self.codecs(Fixed):
             self.assertEqual(encode(Fixed(items=[2, 3])), b'\x01\x23')
             self.assertEqual(decode(b'\x01\x23').n, 1)
@@ -302,7 +302,7 @@ class StaticTests(CodecTestCase):
             fields = ['v' / UInt16]
 
         first = graph(Packet, encoding=True)
-        self.assertNotIn('offset(', str(first))
+        self.assertNotIn('SET buffer(@', str(first))
         self.assertIs(first, graph(Packet, encoding=True))
         obj = Packet(items=[Child(leaf=Leaf(v=1))] * 2)
         self.assertEqual(bytes(obj), bytes([2, 1, 1]))
@@ -325,7 +325,7 @@ class StaticTests(CodecTestCase):
         class Packet(Struct):
             fields = ['n' / UInt8 << sizeof(this.body), 'body' / child]
 
-        self.assertNotIn('offset(', str(graph(Packet, encoding=True)))
+        self.assertNotIn('SET buffer(@', str(graph(Packet, encoding=True)))
         self.assertEqual(bytes(Packet.decode(b'\x01\x02')), b'\x01\x02')
 
     def test_conflicting_measurement_skips_iterator_but_valid_input_propagates_errors(self):
@@ -455,7 +455,7 @@ class StaticTests(CodecTestCase):
             ]
 
         decode_plan = str(graph(Frame))
-        self.assertLess(decode_plan.index('this.n == value'), decode_plan.index('ENTER xs'))
+        self.assertLess(decode_plan.index('@0.value == @2.value'), decode_plan.index('INIT Repeat'))
         for encode, decode in self.codecs(Frame):
             raw = b'\x02ab\x02\x03\x04'
             self.assertEqual(encode(Frame(body=b'ab', count=2, xs=iter([3, 4]))), raw)

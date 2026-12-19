@@ -9,7 +9,7 @@ from functools import partial
 from os import PathLike
 from typing import TYPE_CHECKING, Self, overload
 
-from .expr import MISSING, Expr
+from .expr import MISSING, Expr, ExprOp, rewrite, this
 from .nodes import (
     AlignNode,
     Assert,
@@ -127,6 +127,13 @@ def _anonymous(node: Node) -> bool:
     return isinstance(node, (EmptyNode, PaddingNode, AlignNode))
 
 
+def _struct_member(term: Expr) -> Expr | None:
+    """In a Struct's own bounds, value.x and this.x refer to the same field."""
+    if term._op == ExprOp.MEMBER and term._args[0]._op == ExprOp.VALUE:
+        return Expr(ExprOp.MEMBER, (this, term._args[1]))
+    return None
+
+
 class Struct(metaclass=StructNode):
     fields: Sequence[Field | Assert | Node] = ()
     min_len: int | Expr | None = None
@@ -139,7 +146,7 @@ class Struct(metaclass=StructNode):
     _encoder = _decoder = None
     _encode_graph = _decode_graph = _analysis = None
 
-    def __init_subclass__(cls):
+    def __init_subclass__(cls) -> None:
         super().__init_subclass__()
         if 'layers' in vars(cls):
             raise TypeError(f'{cls.__name__}: declare fields instead of layers')
@@ -168,7 +175,10 @@ class Struct(metaclass=StructNode):
                 names.add(name)
             fields.append(Field(name, _bind(field.node, name is not None)))
         cls.fields = tuple(fields)
-        cls._bounds = bounds(cls.min_len, cls.max_len)
+        cls._bounds = bounds(
+            rewrite(cls.min_len, _struct_member),
+            rewrite(cls.max_len, _struct_member),
+        )
         # Never inherit a parent's compiled layout, even if it is decorated later.
         cls._encoder = cls._decoder = None
         cls._encode_graph = cls._decode_graph = cls._analysis = None

@@ -101,8 +101,8 @@ class Assignments(CodecTestCase):
                 decode(bytes([2, 0, 1, 0, 2, 255]))
         ir = str(graph(Child, encoding=True))
         self.assertEqual(ir.count('ADVANCE 16 @0'), 1)
-        self.assertEqual(ir.count('SET buffer(offset(this.size), 16)'), 1)
-        self.assertLess(ir.index('FINISH'), ir.index('SET buffer(offset(this.size), 16)'))
+        self.assertEqual(ir.count('SET buffer(@0.start, 16)'), 1)
+        self.assertLess(ir.index('FINISH'), ir.index('SET buffer(@0.start, 16)'))
 
     def test_bit_patch_preserves_neighbors_and_range(self):
         class Packet(Struct):
@@ -198,8 +198,8 @@ class Assignments(CodecTestCase):
                 decode(b'\x01' + raw[1:])
 
         ir = str(graph(Packet, encoding=True))
-        self.assertLess(ir.index('offset(this.b)'), ir.index('offset(this.d)'))
-        self.assertLess(ir.index('offset(this.d)'), ir.index('offset(this.a)'))
+        self.assertLess(ir.index('buffer(@1.start,'), ir.index('buffer(@2.start,'))
+        self.assertLess(ir.index('buffer(@2.start,'), ir.index('buffer(@0.start,'))
 
     def test_previous_pending_field_and_independent_size(self):
         class Packet(Struct):
@@ -263,7 +263,7 @@ class Assignments(CodecTestCase):
             ]
 
         plan = str(graph(Packet, encoding=True))
-        self.assertLess(plan.index('offset(this.n)'), plan.index('ENTER body'))
+        self.assertLess(plan.index('buffer(@0.start,'), plan.index('INPUT body'))
         for encode, decode in self.codecs(Packet):
             for flag, body, raw in [
                 (0, 7, b'\x02\x00\x07\x04\x05'),
@@ -438,7 +438,7 @@ class Assignments(CodecTestCase):
         for encoding in (False, True):
             ir = str(graph(Packet, encoding=encoding))
             self.assertNotIn('MEASURE', ir)
-            self.assertIn('branchof(this.word)', ir)
+            self.assertIn('← assigned(@1.branch)' if encoding else '== @1.branch', ir)
         for encode, decode in self.codecs(Packet):
             raw = bytes([1, 0, 7, 8, 9, 4, 2, 1])
             self.assertEqual(encode(Packet(word=7, items=[8, 9])), raw)

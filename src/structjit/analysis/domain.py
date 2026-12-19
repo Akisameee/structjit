@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from math import inf
 
-from ..expr import BOOLEAN_OPS, Expr, ExprOp, structural_key
+from ..expr import BOOLEAN_OPS, Attr, Expr, ExprOp, Slot, structural_key
 from .expressions import Ref, reference
 
 
@@ -105,7 +105,7 @@ class Measure:
         return cls(bounds)
 
 
-type MeasureKey = Ref | tuple[str, int]
+type MeasureKey = Ref | Slot
 type Measurements = Mapping[MeasureKey, Measure]
 
 UNKNOWN = Measure()
@@ -165,16 +165,18 @@ def measure(expr: object, facts: Measurements) -> Measure:
     if not isinstance(expr, Expr):
         return UNKNOWN
     op, args = expr._op, expr._args
-    ref = reference(expr)
-    if ref is not None:
-        fact = facts.get(ref, UNKNOWN)
+    if op == ExprOp.VAR:
+        return facts.get(args, UNKNOWN)
+    if op in (ExprOp.SIZEOF, ExprOp.BITSIZEOF, ExprOp.COUNTOF) and args[0]._op == ExprOp.VAR:
+        attr = Attr.COUNT if op == ExprOp.COUNTOF else Attr.SIZE
+        key: MeasureKey | None = args[0]._args[0], attr
+    else:
+        key = reference(expr)
+    if key is not None:
+        fact = facts.get(key, UNKNOWN)
         return _bytes(fact) if op == ExprOp.SIZEOF else fact
     if op == ExprOp.LITERAL:
         return measure(args[0], facts)
-    if op == ExprOp.VALUE and args:
-        return facts.get(('value', args[0]), UNKNOWN)
-    if op == ExprOp.MEMBER and args[0]._op == ExprOp.CONTEXT:
-        return Measure(Interval(0, LIMIT - 1))
     if len(args) != 2:
         return UNKNOWN
     left, right = (measure(arg, facts) for arg in args)

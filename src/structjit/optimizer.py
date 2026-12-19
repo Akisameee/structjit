@@ -9,10 +9,9 @@ from math import gcd
 
 from .analysis.constraints import Facts, FieldFacts, RepeatBounds
 from .analysis.domain import LIMIT, Interval, Measurements, measure
-from .analysis.expressions import Attr, Ref
-from .expr import Expr, ExprOp, conjunction, rewrite, structural_key
+from .expr import Attr, Expr, ExprOp, conjunction, is_var, rewrite, structural_key
 from .ir import (
-    AdvanceOp, InitOp, Op, OpType, SetOp, SiteOp,
+    AdvanceOp, InitOp, Op, SetOp,
     Block, Edge, Graph, ResultType, Role, Site, WireType,
 )
 from .nodes import StructNode
@@ -21,13 +20,11 @@ __all__ = ['Facts', 'FieldFacts', 'Interval', 'analyze', 'optimize', 'optimize_p
 
 type Length = tuple[str, int | Expr]
 
-_CTX = Expr(ExprOp.CONTEXT)
-
 
 def _fold(op: Op, known: Measurements) -> Op:
     """The solver's future constraints must never become replacement values."""
     if isinstance(op, (SetOp, AdvanceOp)):
-        if op.wire.type is not WireType.BYTES:
+        if op.wire is None or op.wire.type is not WireType.BYTES:
             return op
     elif not isinstance(op, InitOp):
         return op
@@ -42,7 +39,8 @@ def _fold(op: Op, known: Measurements) -> Op:
     if all(a is b for a, b in zip(inputs, op.inputs, strict=True)):
         return op
     if isinstance(op, InitOp):
-        return InitOp(op.site, inputs, op.origin)
+        return replace(op, inputs=inputs)
+    assert op.wire is not None
     return type(op)(op.site, op.wire, inputs, op.origin)
 
 
@@ -54,22 +52,23 @@ def _bound(expr: int | Expr | None, domains: Measurements) -> int | None:
 def _apply(
     plan: Graph,
     replacements: dict[tuple[int, int], Op],
-    guards: dict[tuple[OpType, int], Expr],
-    heads: set[int],
+    guards: dict[tuple[int, int], Expr],
+    heads: dict[int, Site],
 ) -> Graph:
     # A guard inside an existing straight-line block requires a new continuation.
     # Keep original block numbers stable, including CALL and RESUME destinations.
     blocks = list(plan.blocks)
+    boundaries = {end: end for end in plan.ends}
     for number, block in enumerate(plan.blocks):
         dest = number
-        ops = []
-        for offset, op in enumerate(block.ops):
-            op = replacements.get((number, offset), op)
-            ops.append(op)
-            guard = guards.get((op.type, op.site.id)) if isinstance(op, (InitOp, SiteOp)) else None
+        ops: list[Op] = []
+        for offset in range(len(block.ops) + 1):
+            if dest != number and (number, offset) in boundaries:
+                boundaries[number, offset] = dest, len(ops)
+            guard = guards.get((number, offset))
             if guard is not None:
-                if offset + 1 == len(block.ops) and len(block.edges) == 1:
-                    edge = block.edges[0]
+                if offset == len(block.ops) and len(block.edges) == 1:
+                    edge, = block.edges
                     test = guard if edge.guard is None else conjunction(guard, edge.guard)
                     block = replace(block, edges=(replace(edge, guard=test),))
                 else:
@@ -78,12 +77,16 @@ def _apply(
                     blocks.append(block)
                     dest = after
                     ops = []
+            if offset < len(block.ops):
+                ops.append(replacements.get((number, offset), block.ops[offset]))
         edges = block.edges
         if number in heads:
             required, more, stop = edges
-            edges = (required, replace(more, guard=_CTX.i < _CTX.hi), stop)
+            loop = heads[number]
+            test = loop.i < loop.var(Attr.HIGH)
+            edges = (required, replace(more, guard=test), stop)
         blocks[dest] = Block(tuple(ops), edges)
-    return replace(plan, blocks=tuple(blocks))
+    return replace(plan, blocks=tuple(blocks), ends=tuple(map(boundaries.__getitem__, plan.ends)))
 
 
 def _counts(
@@ -134,6 +137,7 @@ def _counts(
 
 
 def _suffix(
+    loop: Site,
     width: Interval,
     limits: Collection[Length],
     bounds: RepeatBounds,
@@ -146,10 +150,11 @@ def _suffix(
     """After i items, can any remaining suffix still meet the length bounds?"""
     if width.exact is not None or not 0 < width.hi < LIMIT // 16:
         return None
+    hi = loop.var(Attr.HIGH)
     low, high = bounds
     if encoding:
         # INIT has already materialized and validated the actual input count.
-        low = high = _CTX.hi
+        low = high = hi
     else:
         lower, upper = (_bound(count, domains) for count in bounds)
         if lower is None or upper is None or max(lower, upper) * width.hi >= LIMIT // 4:
@@ -159,8 +164,8 @@ def _suffix(
         # size + (count - i) * bits vs target_bits, without unsigned subtraction.
         count, bits = (high, width.hi) if minimum else (low, width.lo)
         assert count is not None
-        actual = _CTX.size_bits + count * bits
-        target = target_bits + _CTX.i * bits
+        actual = loop.bits + count * bits
+        target = target_bits + loop.i * bits
         return actual >= target if minimum else actual <= target
 
     check = None
@@ -179,7 +184,7 @@ def _suffix(
         fits = conjunction(possible(True, hint * 8), possible(False, hint * 8))
         check = conjunction(check, Expr(ExprOp.OR, (hint >= LIMIT // 16, fits)))
     if encoding and check is not None:
-        large = _CTX.hi > (LIMIT // 4 - 1) // width.hi
+        large = hi > (LIMIT // 4 - 1) // width.hi
         check = Expr(ExprOp.OR, (large, check))
     return check
 
@@ -188,7 +193,7 @@ def _lengths(plan: Graph, facts: Facts):
     """Only move lengths whose operands are stable at this loop's entry."""
     lengths: defaultdict[int, dict[tuple, Length]] = defaultdict(dict)
     for site, kind, length in plan.loop_limits:
-        if plan.encoding and isinstance(length, Expr) and length._op != ExprOp.FIELD:
+        if plan.encoding and isinstance(length, Expr) and not is_var(length, Attr.VALUE):
             continue
         maximum = _bound(length, facts.domains)
         if maximum is not None and maximum < LIMIT // 16:
@@ -197,8 +202,8 @@ def _lengths(plan: Graph, facts: Facts):
         for site, index in facts.measured_by.items():
             if plan.results[site].type is not ResultType.LIST:
                 continue
-            length = Expr(ExprOp.FIELD, (index, plan.fields[index].name))
-            if facts.domains[Ref(index, Attr.VALUE)].bounds.hi < LIMIT // 16:
+            length = plan.fields[index].value
+            if facts.domains[length._args].bounds.hi < LIMIT // 16:
                 for kind in ('min_len', 'max_len'):
                     lengths[site][kind, structural_key(length)] = (kind, length)
     return lengths
@@ -221,31 +226,30 @@ def _repeat(
             return bounds, None, None
         owner = facts.measured_by.get(site.id)
         if owner is not None:
-            hint = Expr(ExprOp.INPUT_HINT, (owner, plan.fields[owner].name))
+            hint = Expr(ExprOp.INPUT_HINT, (plan.fields[owner].input,))
     else:
         count = field.count if field is not None else None
         bounds, check = _counts(width, limits, bounds, count)
     suffix = _suffix(
-        width, limits, bounds, facts.domains,
+        site, width, limits, bounds, facts.domains,
         inferred=field, hint=hint, encoding=plan.encoding,
     )
     return bounds, check, suffix
 
 
-def _field_guards(plan: Graph, facts: Facts) -> Iterator[tuple[tuple[OpType, int], Expr]]:
+def _field_guards(plan: Graph, facts: Facts) -> Iterator[tuple[tuple[int, int], Expr]]:
     for site, field in zip(plan.fields, facts.fields, strict=True):
-        if field.value is None or Ref(site.index, Attr.VALUE) in facts.constants:
+        if field.value is None or (site.id, Attr.VALUE) in facts.constants:
             continue
         original = plan.shapes[site.id].unsigned
-        ref = Expr(ExprOp.FIELD, (site.index, site.name))
         test = None
         assert original is not None
         if field.value.lo > original.lo:
-            test = ref >= field.value.lo
+            test = site.value >= field.value.lo
         if field.value.hi < original.hi:
-            test = conjunction(test, ref <= field.value.hi)
+            test = conjunction(test, site.value <= field.value.hi)
         if test is not None:
-            yield (OpType.LEAVE, site.id), test
+            yield plan.ends[site.id], test
 
 
 def analyze(plan: Graph, *, children: Mapping[int, Interval] | None = None) -> Facts:
@@ -258,7 +262,7 @@ def optimize(plan: Graph) -> Graph:
     guards = dict(_field_guards(plan, facts)) if facts.feasible and not plan.encoding else {}
     lengths = _lengths(plan, facts) if facts.feasible else {}
     replacements: dict[tuple[int, int], Op] = {}
-    heads = set()
+    heads = {}
     for number, block in enumerate(plan.blocks):
         for offset, original in enumerate(block.ops):
             op = _fold(original, facts.constants) if facts.constants else original
@@ -266,12 +270,12 @@ def optimize(plan: Graph) -> Graph:
                 site = op.site
                 bounds, entry, suffix = _repeat(plan, facts, site, op.inputs, lengths[site.id].values())
                 if entry is not None:
-                    guards[OpType.INIT, site.id] = entry
+                    guards[number, offset + 1] = entry
                 if suffix is not None:
                     item, = plan.results[site.id].parts
-                    guards[OpType.LEAVE, item] = suffix
+                    guards[plan.ends[item]] = suffix
                 if op.inputs[1] is None and bounds[1] is not None:
-                    heads.add(block.edges[0].target)
+                    heads[block.edges[0].target] = site
                 if bounds[0] is not op.inputs[0] or bounds[1] is not op.inputs[1]:
                     op = replace(op, inputs=bounds)
             if op is not original:

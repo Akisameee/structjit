@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from ..errors import DecodeError, EncodeError
-from ..expr import MISSING, Expr, ExprOp, evaluate, rewrite
+from ..expr import MISSING, Attr, Expr, ExprOp, Slot, evaluate, is_var, rewrite
 from ..ir import (
     AdvanceOp, InitOp, OpType, ReturnOp, SetOp, SiteOp,
     DefaultType, Role, Site, Wire, WireType, bind_graph,
@@ -20,97 +20,55 @@ if TYPE_CHECKING:
     from ..fields import Struct
 
 
-@dataclass(slots=True)
-class _Cell:
-    start: int
-    source: Any
-    parent: _Cell | None = None
-    value: Any = 0
-    lower: int = 0
-    upper: int | None = None
-    floor: int = 0
-    records: list[_Cell] = field(init=False, repr=False, compare=False)
-    arguments: tuple[int | None, ...] = ()
-    generated: dict | None = None
-    branch: int = 0
-    width: int | None = None
+type Slots = dict[Slot, Any]
+_UNSET = object()  # MISSING is a legitimate input slot value.
 
 
 @dataclass(slots=True)
 class _Context:
-    """A view of the active path. No field values or iterator state are copied."""
+    """One Struct call, with a first-write log for its current alternative."""
 
-    base: _Cell
-    cell: _Cell
-    at: int
-    stack_size: int
+    plan: BoundGraph
+    values: Slots
+    result: Struct
+    source: Any
+    arguments: tuple[int | None, ...]
+    start: int
+    floor: int
+    generated: dict[int, object] = field(default_factory=dict)
+    bits: int = 0
+    changes: Slots | None = None
 
-    @property
-    def fields(self):
-        return vars(self.base.value)
+    def get(self, site: int, attr: Attr = Attr.VALUE) -> Any:
+        return self.values[site, attr]
 
-    @property
-    def value(self):
-        return self.cell.value
+    def put(self, site: int, value: object, attr: Attr = Attr.VALUE) -> None:
+        key = site, attr
+        if self.changes is not None and key not in self.changes:
+            self.changes[key] = self.values.get(key, _UNSET)
+        self.values[key] = value
 
-    @property
-    def bits(self):
-        return self.at - self.base.start
+    def result_object(self) -> Struct:
+        fields = vars(self.result)
+        for site in self.plan.graph.fields:
+            if site.name is not None:
+                fields[site.name] = self.get(site.id)
+        return self.result
 
-    @property
-    def size_bits(self):
-        return self.at - self.cell.start
-
-    @property
-    def i(self):
-        return len(self.cell.value)
-
-    @property
-    def lo(self):
-        return self.cell.lower
-
-    @property
-    def hi(self):
-        return self.cell.upper
-
-    @property
-    def input_absent(self):
-        return self.cell.source is MISSING or self.cell.source is None
-
-    @property
-    def absent(self):
-        return self.cell.value is None
-
-    @property
-    def pending(self):
-        return self.stack_size > self.cell.floor
-
-    def field_size(self, index: int, following: int | None, *, bits: bool) -> int:
-        records = self.base.records
-        end = self.at if following is None else records[following].start
-        width = end - records[index].start
-        if bits:
-            return width
+    @staticmethod
+    def whole_bytes(width: int) -> int:
         size, tail = divmod(width, 8)
         if tail:
             raise _RejectCandidate
         return size
 
-    def index(self, depth: int) -> int:
-        item = self.cell
-        for _ in range(depth + 1):
-            assert item.parent is not None
-            item = item.parent
-        return len(item.value)
-
 
 @dataclass(slots=True)
 class _Checkpoint:
     at: int
-    cell: _Cell
     block: int
     edge: int
-    undo: int
+    previous: Slots | None
 
 
 class _RejectCandidate(Exception):
@@ -124,16 +82,28 @@ class Search:
         self.furthest = 0
         self.snapshots: dict[int, tuple[object, tuple]] = {}
         self.stack: list[_Checkpoint] = []
-        self.undo: list[tuple[dict | list, Any]] = []
         self.at = 0
+        self.pending_end: int | None = None
 
-    def backtrack(self) -> _Checkpoint:
-        saved = self.stack.pop()
-        while len(self.undo) > saved.undo:
-            target, key = self.undo.pop()
-            del target[key]
-        self.at = saved.at
-        return saved
+    def checkpoint(self, ctx: _Context, pc: int, edge: int) -> None:
+        self.stack.append(_Checkpoint(self.at, pc, edge, ctx.changes))
+        ctx.changes = {}
+
+    def backtrack(self, ctx: _Context) -> _Checkpoint:
+        point = self.stack.pop()
+        changes, ctx.changes = ctx.changes, point.previous
+        assert changes is not None
+        for key, old in changes.items():
+            if old is _UNSET:
+                del ctx.values[key]
+            else:
+                ctx.values[key] = old
+        # INIT can replace an inner list. Restore its identity before truncating.
+        for (site, attr), old in changes.items():
+            if attr == Attr.INDEX and old is not _UNSET:
+                del ctx.get(site)[old:]
+        self.at = point.at
+        return point
 
     def struct[S: Struct](
         self,
@@ -145,101 +115,115 @@ class Search:
     ) -> Iterator[tuple[S, int]]:
         """Enumerate independent snapshots, or deliver the first complete match."""
         self.at = start
-        base = _Cell(start, source)
-        plan = bind_graph(cls, encoding=self.encoding)
+        ctx = self.open_struct(bind_graph(cls, encoding=self.encoding), source)
+        if ctx is None:
+            return
         resume = False
         try:
-            while self.run(plan, base, resume):
+            while self.run(ctx, resume):
+                result = cast(S, ctx.result)
                 if not complete:
-                    yield deepcopy(base.value), self.at
+                    yield deepcopy(result), self.at
                 elif self.complete():
-                    yield base.value, self.at
+                    yield result, self.at
                     return
                 resume = True
         finally:
             self.stack.clear()
-            self.undo.clear()
 
     def complete(self) -> bool:
         if self.encoding:
             return self.at % 8 == 0
         return self.at == len(self.data) * 8
 
-    def open_struct(self, plan: BoundGraph, base: _Cell) -> bool:
-        if self.encoding:
-            if isinstance(base.source, plan.root):
-                base.source = vars(base.source)
-            elif not isinstance(base.source, dict):
-                return False
-        base.records = cast(list[_Cell], [None] * len(plan.graph.fields))
-        base.floor = len(self.stack)
+    def open_struct(
+        self,
+        plan: BoundGraph,
+        source: object,
+        arguments: tuple[int | None, ...] = (),
+    ) -> _Context | None:
         cls = cast('type[Struct]', plan.root)
-        base.value = cls.__new__(cls)
-        return True
+        if self.encoding:
+            if isinstance(source, cls):
+                source = vars(source)
+            elif not isinstance(source, dict):
+                return None
+        return _Context(
+            plan, {}, cls.__new__(cls),
+            source, arguments, self.at, len(self.stack),
+        )
 
-    def run(self, plan: BoundGraph, base: _Cell, resume: bool) -> bool:
+    def child(self, ctx: _Context, site: Site) -> _Context | None:
+        graph = ctx.plan.graph
+        target = graph.child_index(site)
+        plan = bind_graph(ctx.plan.children[target], encoding=self.encoding, nested=True)
+        source = ctx.get(site.id, Attr.INPUT) if self.encoding else MISSING
+        arguments = tuple(ctx.get(graph.fields[index].id) for index in graph.arguments[target])
+        return self.open_struct(plan, source, arguments)
+
+    def run(self, ctx: _Context, resume: bool) -> bool:
         """Run nested graphs without using Python recursion for calls or retries."""
-        callers: list[tuple[BoundGraph, _Cell, int]] = []
-        if not resume and not self.open_struct(plan, base):
-            return False
-        cell = base
-        pc = plan.graph.entry
+        callers: list[tuple[_Context, int, int]] = []
+        pc = ctx.plan.graph.entry
         while True:
             if resume:
-                if len(self.stack) == base.floor:
+                if len(self.stack) == ctx.floor:
                     if not callers:
                         return False
-                    plan, base, pc = callers.pop()
+                    ctx, pc, _ = callers.pop()
                     continue
-                saved = self.backtrack()
-                cell, pc = saved.cell, saved.block
-                first = saved.edge
+                saved = self.backtrack(ctx)
+                pc, first = saved.block, saved.edge
             else:
                 first = 0
                 call = None
-                for op in plan.graph.blocks[pc].ops:
+                self.pending_end = None
+                for op in ctx.plan.graph.blocks[pc].ops:
                     # Calls and returns always terminate the operation list.
                     if isinstance(op, ReturnOp):
+                        ctx.result_object()
                         if not callers:
                             return True
-                        plan, base, pc = callers.pop()
+                        finished = ctx
+                        ctx, pc, site_id = callers.pop()
+                        ctx.put(site_id, finished.result)
+                        ctx.put(site_id, len(self.stack) > finished.floor, Attr.PENDING)
                         break
                     if op.type in (OpType.CALL, OpType.RESUME):
                         call = op
                         break
                     try:
-                        next_cell = self.execute(op, cell, base, plan)
+                        self.execute(op, ctx)
                     except _RejectCandidate:
-                        next_cell = None
+                        resume = True
+                        break
                     except Exception as exc:
                         if op.origin:
                             exc.add_note(op.origin)
                         raise
-                    if next_cell is None:
-                        resume = True
-                        break
-                    cell = next_cell
                 if resume:
                     continue
                 if call is not None:
-                    target = plan.graph.child_index(call.site)
-                    child = bind_graph(plan.children[target], encoding=self.encoding, nested=True)
+                    site_id = call.site.id
                     resume = call.type is OpType.RESUME
-                    if not resume and not self.open_struct(child, cell):
-                        resume = True
-                        continue
-                    if not resume and (indices := plan.graph.arguments[target]):
-                        cell.arguments = tuple(base.records[index].value for index in indices)
-                    callers.append((plan, base, pc))
-                    plan, base, pc = child, cell, child.graph.entry
+                    if resume:
+                        child = ctx.get(site_id, Attr.CHILD)
+                    else:
+                        child = self.child(ctx, call.site)
+                        if child is None:
+                            resume = True
+                            continue
+                        ctx.put(site_id, child, Attr.CHILD)
+                    callers.append((ctx, pc, site_id))
+                    ctx, pc = child, child.plan.graph.entry
                     continue
 
-            edges = plan.graph.blocks[pc].edges
+            edges = ctx.plan.graph.blocks[pc].edges
             resume = True
             for i in range(first, len(edges)):
                 edge = edges[i]
                 try:
-                    if edge.guard is not None and not self.eval(edge.guard, cell, base):
+                    if edge.guard is not None and not self.eval(edge.guard, ctx):
                         continue
                 except _RejectCandidate:
                     break
@@ -248,7 +232,7 @@ class Search:
                         exc.add_note(edge.origin)
                     raise
                 if not edge.commit and i + 1 < len(edges):
-                    self.stack.append(_Checkpoint(self.at, cell, pc, i + 1, len(self.undo)))
+                    self.checkpoint(ctx, pc, i + 1)
                 pc = edge.target
                 resume = False
                 break
@@ -256,92 +240,73 @@ class Search:
     def execute(
         self,
         op: SiteOp | SetOp | AdvanceOp | InitOp,
-        cell: _Cell,
-        base: _Cell,
-        plan: BoundGraph,
-    ) -> _Cell | None:
+        ctx: _Context,
+    ) -> None:
         site = op.site
-        if op.type is OpType.ENTER:
-            source = MISSING
-            if self.encoding:
-                if site.role is Role.ITEM:
-                    source = cell.source[len(cell.value)]
-                elif site.role is Role.BRANCH:
-                    source = cell.source
-                source = self.input_value(site, base, plan, source)
-            if site.role is Role.FIELD:
-                # The owning Struct is already the active base. Avoid a parent cycle.
-                record = _Cell(self.at, source)
-                base.records[site.index] = record
-                return record
-            return _Cell(self.at, source, cell)
-
-        if op.type is OpType.LEAVE:
-            parent = cell.parent
-            if site.role is Role.FIELD:
-                name = site.name
-                if name is not None:
-                    self.store(vars(base.value), name, cell.value)
-                return base
-            assert parent is not None
-            if site.role is Role.BRANCH:
-                parent.branch = site.index
-                parent.value = cell.value
-            else:
-                if self.stack:
-                    self.undo.append((parent.value, -1))
-                parent.value.append(cell.value)
-            return parent
-
-        if isinstance(op, SetOp):
-            self.assign(op, cell, base, plan)
+        if op.type is OpType.INPUT:
+            ctx.put(site.id, self.input_value(site, ctx), Attr.INPUT)
+        elif isinstance(op, SetOp):
+            self.assign(op, ctx)
         elif isinstance(op, AdvanceOp):
-            width = cell.width
-            if width is None:
-                width = self.bit_width(op.wire.width(op.inputs), cell, base)
+            if self.pending_end is None:
+                width = self.bit_width(op.wire.width(op.inputs), ctx)
                 if width < 0:
                     raise _RejectCandidate
                 self.ensure(self.at + width)
+            else:
+                width = self.pending_end - self.at
+                self.pending_end = None
             self.advance(width)
         elif isinstance(op, InitOp):
             low, high = op.inputs
-            cell.lower = self.size(low, cell, base)
-            cell.upper = self.size(high, cell, base) if high is not None else None
-            if cell.lower < 0 or (cell.upper is not None and cell.lower > cell.upper):
-                return None
+            lower = self.size(low, ctx)
+            upper = self.size(high, ctx) if high is not None else None
+            if lower < 0 or (upper is not None and lower > upper):
+                raise _RejectCandidate
             if self.encoding:
-                cell.source = self.sequence(cell.source)
-                n = len(cell.source)
-                if n < cell.lower or (cell.upper is not None and n > cell.upper):
-                    return None
-                cell.lower = cell.upper = n
-            cell.value = []
+                items = self.sequence(ctx.get(site.id, Attr.INPUT))
+                n = len(items)
+                if n < lower or (upper is not None and n > upper):
+                    raise _RejectCandidate
+                ctx.put(site.id, items, Attr.INPUT)
+                lower = upper = n
+            ctx.put(site.id, 0, Attr.INDEX)
+            ctx.put(site.id, lower, Attr.LOW)
+            ctx.put(site.id, upper, Attr.HIGH)
+            ctx.put(site.id, [])
+        elif op.type is OpType.APPEND:
+            item, = ctx.plan.graph.results[site.id].parts
+            items = ctx.get(site.id)
+            items.append(ctx.get(item))
+            ctx.put(site.id, len(items), Attr.INDEX)
         elif op.type is not OpType.FINISH:
             raise NotImplementedError(op.type)
-        return cell
 
     @staticmethod
-    def input_value(site: Site, base: _Cell, plan: BoundGraph, source: object = MISSING):
-        if site.name is not None:
-            source = dict.get(base.source, site.name, MISSING)
+    def input_value(site: Site, ctx: _Context) -> object:
+        source = MISSING
+        if site.parent is not None:
+            source = ctx.get(site.parent, Attr.INPUT)
+            if site.role is Role.ITEM:
+                source = source[ctx.get(site.parent, Attr.INDEX)]
+        elif site.name is not None:
+            source = dict.get(ctx.source, site.name, MISSING)
         if source is not MISSING or site.default_type is DefaultType.NONE:
             return source
-        fallback = plan.defaults[site.id]
+        fallback = ctx.plan.defaults[site.id]
         if site.default_type is DefaultType.VALUE:
             return fallback
-        if base.generated is None:
-            base.generated = {}
-        if site.id not in base.generated:
+        if site.id not in ctx.generated:
             assert callable(fallback)
-            base.generated[site.id] = fallback()
-        return base.generated[site.id]
+            ctx.generated[site.id] = fallback()
+        return ctx.generated[site.id]
 
-    def prepare(self, expr: Expr, base: _Cell, plan: BoundGraph):
+    def prepare(self, expr: Expr, ctx: _Context):
         def snapshot(term: Expr) -> int | None:
             if term._op not in (ExprOp.INPUT_SIZE, ExprOp.INPUT_COUNT):
                 return None
-            site = plan.graph.fields[term._args[0]]
-            source = self.input_value(site, base, plan)
+            site = ctx.plan.graph.sites[term._args[0]]
+            source = self.input_value(site, ctx)
             if term._op == ExprOp.INPUT_SIZE:
                 if not isinstance(source, bytes):
                     raise _RejectCandidate
@@ -350,24 +315,25 @@ class Search:
 
         return rewrite(expr, snapshot)
 
-    def eval(self, expr: object, cell: _Cell, base: _Cell):
-        return evaluate(expr, _Context(base, cell, self.at, len(self.stack)))
+    def eval(self, expr: object, ctx: _Context):
+        ctx.bits = self.at - ctx.start
+        return evaluate(expr, ctx)
 
-    def size(self, expr: int | Expr, cell: _Cell, base: _Cell) -> int:
-        result = self.eval(expr, cell, base)
+    def size(self, expr: int | Expr, ctx: _Context) -> int:
+        result = self.eval(expr, ctx)
         if type(result) is not int:
             raise TypeError(f'{expr!r} must yield an integer')
         return result
 
-    def bit_width(self, width: int | Expr, cell: _Cell, base: _Cell) -> int:
+    def bit_width(self, width: int | Expr, ctx: _Context) -> int:
         if isinstance(width, Expr) and width._op == ExprOp.BYTE_BITS:
-            return self.size(width._args[0], cell, base) * 8
+            return self.size(width._args[0], ctx) * 8
         if isinstance(width, Expr) and width._op == ExprOp.ALIGN_BITS:
-            unit = self.size(width._args[0], cell, base)
+            unit = self.size(width._args[0], ctx)
             if unit <= 0:
                 raise _RejectCandidate
-            return (base.start - self.at) % (unit * 8)
-        return self.size(width, cell, base)
+            return (ctx.start - self.at) % (unit * 8)
+        return self.size(width, ctx)
 
     def ensure(self, end: int) -> None:
         if end > len(self.data) * 8:
@@ -379,33 +345,34 @@ class Search:
         self.at += width
         self.furthest = max(self.furthest, self.at)
 
-    def span(self, expr: Expr, cell: _Cell, base: _Cell) -> tuple[int, int]:
+    def span(self, expr: Expr, ctx: _Context) -> tuple[int, int]:
         offset, length = expr._args
-        start = self.at if offset._op == ExprOp.POS else base.start + self.size(offset, cell, base)
-        width = self.bit_width(length, cell, base)
-        if start < base.start or width < 0:
+        start = self.at if offset._op == ExprOp.POS else ctx.start + self.size(offset, ctx)
+        width = self.bit_width(length, ctx)
+        if start < ctx.start or width < 0:
             raise _RejectCandidate
         if offset._op == ExprOp.POS:
-            cell.width = width
+            self.pending_end = start + width
         elif start + width > self.at:
             raise _RejectCandidate
         return start, start + width
 
-    def assign(self, op: SetOp, cell: _Cell, base: _Cell, plan: BoundGraph) -> None:
+    def assign(self, op: SetOp, ctx: _Context) -> None:
         site, wire = op.site, op.wire
         dest, source = op.inputs
-        target = base.records[site.index] if site.role is Role.FIELD else cell
+        if wire is None:
+            ctx.put(site.id, self.eval(source, ctx), dest._args[1])
+            return
         if dest._op == ExprOp.BUFFER:
-            start, end = self.span(dest, cell, base)
-            data = target.value if source._op == ExprOp.VALUE else self.eval(source, cell, base)
-            self.store_buffer(wire, start, end, data)
+            start, end = self.span(dest, ctx)
+            self.store_buffer(wire, start, end, self.eval(source, ctx))
             return
         if source._op == ExprOp.BUFFER:
-            start, end = self.span(source, cell, base)
+            start, end = self.span(source, ctx)
             self.ensure(end)
             result = self.load_buffer(wire, start, end)
-        elif source._op == ExprOp.INPUT:
-            result = target.source
+        elif is_var(source, Attr.INPUT):
+            result = ctx.values[source._args]
             if wire.type is WireType.EMPTY:
                 if result is not MISSING and result is not None:
                     raise _RejectCandidate
@@ -415,16 +382,13 @@ class Search:
             elif wire.type in (WireType.PADDING, WireType.ALIGN) and result is MISSING:
                 result = 0
         elif source._op == ExprOp.ASSIGNED:
-            result = self.eval(self.prepare(source._args[0], base, plan), cell, base)
-            supplied = target.source
+            result = self.eval(self.prepare(source._args[0], ctx), ctx)
+            supplied = ctx.get(site.id, Attr.INPUT)
             if supplied is not MISSING and (not isinstance(supplied, int) or supplied != result):
                 raise _RejectCandidate
         else:
-            result = self.eval(source, cell, base)
-        target.value = result
-        if target is not cell:
-            # LEAVE has already published the earlier field.
-            vars(base.value)[site.name] = result
+            result = self.eval(source, ctx)
+        ctx.put(dest._args[0], result)
 
     def load_buffer(self, wire: Wire, start: int, end: int) -> int | bytes:
         assert isinstance(self.data, bytes)
@@ -472,11 +436,6 @@ class Search:
                 raise _RejectCandidate
             self.snapshots[key] = supplied, tuple(supplied)
         return self.snapshots[key][1]
-
-    def store(self, fields: dict[str, object], name: str, candidate: object) -> None:
-        if self.stack:
-            self.undo.append((fields, name))
-        fields[name] = candidate
 
 
 def decode[S: Struct](cls: type[S], data: bytes | bytearray | memoryview) -> S:

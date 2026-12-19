@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import cast
 
-from ..expr import MISSING, Expr, ExprOp, structural_key
+from ..expr import MISSING, Attr, Expr, ExprOp, structural_key
 from ..nodes import (
     AlignNode,
     Assert,
@@ -30,7 +30,7 @@ from .domain import (
     LIMIT, UNKNOWN, Interval, Measure, MeasureKey, Result, ResultType, Shape, combine, constant,
     measure, number, unsigned,
 )
-from .expressions import Attr, ExprScope, Ref, references
+from .expressions import ExprScope, Ref, references
 
 _EMPTY = Result(ResultType.NONE)
 

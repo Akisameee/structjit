@@ -17,13 +17,20 @@ from structjit import (
     UInt,
     UInt8,
     UInt16,
+    branchof,
+    countof,
+    pos,
+    sizeof,
     this,
     value,
 )
+from structjit.expr import Attr
 from structjit.fields import Field as BoundField
-from structjit.ir import OpType, graph
+from structjit.ir import AdvanceOp, InitOp, OpType, SetOp, SiteOp, graph
+from structjit.ir.lower import BoundGraph
 from structjit.nodes import ChoiceNode, RepeatNode
 from structjit.python import Search
+from structjit.python.search import _Context
 
 
 class NodeTests(TestCase):
@@ -102,16 +109,22 @@ class NodeTests(TestCase):
         calls = []
 
         class Probe(Search):
-            def execute(self, op, cell, base, plan):
+            def execute(
+                self,
+                op: SiteOp | SetOp | AdvanceOp | InitOp,
+                ctx: _Context,
+            ) -> None:
                 if (
-                    op.type is OpType.SET
-                    and op.inputs[0]._op == 'value'
+                    isinstance(op, SetOp)
+                    and op.wire is not None
+                    and op.inputs[0]._op == 'var'
                     and op.wire.bits == 8
                 ):
-                    calls.append((self.encoding, cell.start, self.at))
-                return super().execute(op, cell, base, plan)
+                    start = ctx.start + ctx.get(op.site.id, Attr.START)
+                    calls.append((self.encoding, start, self.at))
+                super().execute(op, ctx)
 
-        shared = UInt8 | UInt16
+        shared = UInt8[1] | UInt16
 
         class Pair(Struct):
             fields = ['a' / shared, 'b' / shared]
@@ -120,7 +133,7 @@ class NodeTests(TestCase):
             op.site.id
             for block in graph(Pair).blocks
             for op in block.ops
-            if op.type is OpType.SET and op.wire.bits == 8
+            if isinstance(op, SetOp) and op.wire is not None and op.wire.bits == 8
         ]
         self.assertEqual(len(set(sites)), 2)
         raw = bytes.fromhex('01 0203')
@@ -178,10 +191,15 @@ class NodeTests(TestCase):
             fields = ['n' / UInt8 | UInt16]
 
         class Probe(Search):
-            def open_struct(self, plan, base):
+            def open_struct(
+                self,
+                plan: BoundGraph,
+                source: object,
+                arguments: tuple[int | None, ...] = (),
+            ) -> _Context | None:
                 if plan.root is Child:
                     calls.append((self.encoding, self.at))
-                return super().open_struct(plan, base)
+                return super().open_struct(plan, source, arguments)
 
         class Container(Struct):
             fields = ['a' / Child, 'b' / Child[2], 'end' / UInt8 << 255]
@@ -257,10 +275,14 @@ class StackTests(TestCase):
         class Probe(Search):
             buffers = []
 
-            def store(self, fields, name, candidate):
-                if name == 'items':
-                    self.buffers.append(candidate)
-                return super().store(fields, name, candidate)
+            def execute(
+                self,
+                op: SiteOp | SetOp | AdvanceOp | InitOp,
+                ctx: _Context,
+            ) -> None:
+                super().execute(op, ctx)
+                if op.type is OpType.FINISH:
+                    self.buffers.append(ctx.get(op.site.id))
 
         search = Probe(b'abc\xff')
         obj, _ = next(search.struct(Block, 0, complete=True))
@@ -279,7 +301,7 @@ class StackTests(TestCase):
         class Observed(Search):
             reads = []
 
-            def advance(self, width):
+            def advance(self, width: int) -> None:
                 self.reads.append(self.at)
                 return super().advance(width)
 
@@ -307,6 +329,57 @@ class StackTests(TestCase):
                 ([(258, 3)], 24),
                 ([], 0),
             ],
+        )
+
+    def test_nested_resume_restores_rows_and_child_offsets(self):
+        class Child(Struct):
+            fields = [
+                'n' / UInt8 | UInt16,
+                'tag' / UInt8 << (sizeof(this.n) + branchof(this.n)),
+            ]
+
+        class Table(Struct):
+            fields = ['rows' / (Child * 1) * 2]
+
+        raw = bytes.fromhex('99 01 01 03 01 03 03')
+        paths = list(Search(raw).struct(Table, 8))
+        self.assertEqual(
+            [
+                ([row[0].n for row in obj.rows], end)
+                for obj, end in paths
+            ],
+            [([1, 3], 40), ([1, 0x0301], 48), ([0x0101, 0x0103], 56)],
+        )
+
+    def test_nested_encode_resumes_defaults_and_reopens_later_children(self):
+        calls = []
+
+        def make():
+            calls.append(len(calls) + 1)
+            return iter([calls[-1]])
+
+        class Child(Struct):
+            fields = [
+                'n' / UInt8 | UInt16,
+                'count' / UInt8 << countof(this.data),
+                'data' / (UInt8 * this.count)(default_factory=make),
+            ]
+
+        class Table(Struct):
+            fields = ['rows' / (Child * 1) * 2, Assert(pos.bits == 56)]
+
+        search = Search()
+        paths = [
+            (bytes(search.data[:end // 8]), obj)
+            for obj, end in search.struct(Table, 0, {'rows': [[{'n': 4}], [{'n': 5}]]})
+        ]
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(
+            [
+                (wire.hex(), [row[0].data for row in obj.rows])
+                for wire, obj in paths
+            ],
+            [('04010100050102', [[1], [2]]), ('00040101050103', [[1], [3]])],
         )
 
     def test_no_future_fields_leak_on_backtrack(self):
